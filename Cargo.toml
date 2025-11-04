@@ -1,0 +1,32 @@
+[package]
+authors = ["jarkkojs", "aarbuzov"]
+name = "lrzsz2"
+description = "ZMODEM file transfer utilities"
+repository = "https://codeberg.org/jarkko/zmodem2.git"
+license = "MIT OR Apache-2.0"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.73"
+
+[dependencies]
+anyhow = "1.0"
+argh = "0.1"
+indicatif = "0.17"
+zmodem2 = { path = "../zmodem2", version = "0.3.0" }
+
+[[bin]]
+name = "rz2"
+path = "src/bin/rz2.rs"
+
+[[bin]]
+name = "sz2"
+path = "src/bin/sz2.rs"
+
+[dev-dependencies]
+env_logger = "0.10"
+log = "0.4"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+harness = true
