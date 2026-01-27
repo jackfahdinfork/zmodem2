@@ -1,8 +1,13 @@
-//! SPDX-License-Identifier: GPL-3-0-or-later
-//! Copyright (c) 2017-2020 Alexey Arbuzov
-//! Copyright (c) 2023-2025 Jarkko Sakkinen
+// SPDX-License-Identifier: GPL-3-0-or-later
+// Copyright (c) 2017-2020 Alexey Arbuzov
+// Copyright (c) 2023-2025 Jarkko Sakkinen
+
+mod serial;
 
 use std::io::{stdin, stdout, Read as StdRead, Stdin, Stdout, Write as StdWrite};
+
+pub use serial::configure_nonblocking;
+pub use serial::configure_raw_mode;
 
 pub trait ReadWrite: zmodem2::Read + zmodem2::Write + StdRead + StdWrite {}
 
