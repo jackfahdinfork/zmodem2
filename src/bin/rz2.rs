@@ -8,7 +8,10 @@ use anyhow::{bail, Context};
 use argh::FromArgs;
 use indicatif::{ProgressBar, ProgressStyle};
 use lrzsz2::ReadWrite;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(FromArgs, Debug)]
@@ -20,6 +23,35 @@ struct Arguments {
     /// download directory
     #[argh(positional)]
     path: String,
+}
+
+#[cfg(unix)]
+fn filename_from_u8(bytes: &[u8]) -> anyhow::Result<OsString> {
+    let path = Path::new(OsStr::from_bytes(bytes));
+    let name = path
+        .components()
+        .next_back()
+        .and_then(|c| match c {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .with_context(|| format!("malformed filename: '{}'", String::from_utf8_lossy(bytes)))?;
+    Ok(name.to_os_string())
+}
+
+#[cfg(not(unix))]
+fn filename_from_u8(bytes: &[u8]) -> anyhow::Result<OsString> {
+    let filename_str = std::str::from_utf8(bytes).context("invalid UTF-8 in filename")?;
+    let path = Path::new(filename_str);
+    let name = path
+        .components()
+        .next_back()
+        .and_then(|c| match c {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .with_context(|| format!("malformed filename: '{}'", filename_str))?;
+    Ok(name.to_os_string())
 }
 
 fn main() -> anyhow::Result<()> {
@@ -53,22 +85,7 @@ fn main() -> anyhow::Result<()> {
             && state.file_name() != current_filename.as_slice()
         {
             let filename_bytes = state.file_name();
-            let received_filename = Path::new(
-                std::str::from_utf8(filename_bytes)
-                    .with_context(|| "invalid UTF-8 in filename".to_string())?,
-            )
-            .components()
-            .next_back()
-            .and_then(|c| match c {
-                Component::Normal(name) => Some(name),
-                _ => None,
-            })
-            .with_context(|| {
-                format!(
-                    "malformed filename: '{}'",
-                    std::str::from_utf8(filename_bytes).unwrap_or("<invalid>")
-                )
-            })?;
+            let received_filename = filename_from_u8(filename_bytes)?;
 
             let path = dest_dir.join(received_filename);
             let file = File::create(&path)

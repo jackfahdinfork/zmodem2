@@ -8,7 +8,11 @@ use anyhow::{bail, Context};
 use argh::FromArgs;
 use indicatif::{ProgressBar, ProgressStyle};
 use lrzsz2::ReadWrite;
+use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 #[derive(FromArgs, Debug)]
@@ -20,6 +24,16 @@ struct Arguments {
     /// list of files
     #[argh(positional)]
     paths: Vec<String>,
+}
+
+#[cfg(unix)]
+fn filename_u8_from_os(name: &OsStr) -> Cow<'_, [u8]> {
+    Cow::Borrowed(name.as_bytes())
+}
+
+#[cfg(not(unix))]
+fn filename_u8_from_os(name: &OsStr) -> Cow<'_, [u8]> {
+    Cow::Owned(name.to_string_lossy().into_owned().into_bytes())
 }
 
 fn main() -> anyhow::Result<()> {
@@ -44,9 +58,10 @@ fn main() -> anyhow::Result<()> {
     let filename = filename_path
         .file_name()
         .with_context(|| format!("'{}'", first_path))?;
-    let filename_str = filename.to_str().context("invalid UTF-8")?;
+    let filename_str = filename.to_string_lossy();
+    let filename_u8 = filename_u8_from_os(filename);
     let size = file.metadata()?.len();
-    let mut state = zmodem2::Transmission::set_first_file(filename_str, size as u32)?;
+    let mut state = zmodem2::Transmission::set_first_file_u8(filename_u8.as_ref(), size as u32)?;
 
     let pb = ProgressBar::new(size);
     pb.set_style(
@@ -85,9 +100,10 @@ fn main() -> anyhow::Result<()> {
         let filename = filename_path
             .file_name()
             .with_context(|| format!("'{}'", path))?;
-        let filename_str = filename.to_str().context("invalid UTF-8")?;
+        let filename_str = filename.to_string_lossy();
+        let filename_u8 = filename_u8_from_os(filename);
         let size = file.metadata()?.len();
-        state.set_next_file(filename_str, size as u32)?;
+        state.set_next_file_u8(filename_u8.as_ref(), size as u32)?;
         let pb = ProgressBar::new(size);
         pb.set_style(
             ProgressStyle::default_bar()

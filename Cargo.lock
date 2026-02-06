@@ -595,9 +595,9 @@ checksum = "d7249219f66ced02969388cf2bb044a09756a083d0fab1e566056b04d9fbcaa5"
 
 [[package]]
 name = "zmodem2"
-version = "0.4.8"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f593b430f720f1fbb4b7d3bc13917c627ac24e268d22639768713de5ff42731b"
+checksum = "60306cc3296aff5ddfa1a648006873e0f47e1eac8c84d67a779cb9639836a5a3"
 dependencies = [
  "bitflags",
  "hex",
