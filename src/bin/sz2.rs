@@ -215,6 +215,7 @@ fn main() -> anyhow::Result<()> {
                 zmodem2::SenderEvent::SessionComplete => {
                     session_done = true;
                 }
+                zmodem2::SenderEvent::Aborted => bail!("ZMODEM session aborted"),
             }
         }
 

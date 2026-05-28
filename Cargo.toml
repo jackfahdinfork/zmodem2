@@ -13,7 +13,7 @@ version = "0.3.4"
 anyhow = "1.0"
 argh = "0.1"
 indicatif = "0.17"
-zmodem2 = "0.5.0"
+zmodem2 = "0.6.0"
 
 [[bin]]
 name = "rz2"
