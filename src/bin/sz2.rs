@@ -51,6 +51,14 @@ fn prepare_send_file(
     let filename_str = filename.to_string_lossy().into_owned();
     let filename_u8 = filename_u8_from_os(filename).into_owned();
     let size = file.metadata()?.len();
+    if size > u64::from(u32::MAX) {
+        bail!(
+            "'{}' is too large: {} bytes exceeds {}",
+            path,
+            size,
+            u32::MAX
+        );
+    }
     let size_u32 = size as u32;
 
     let pb = if show_progress {
