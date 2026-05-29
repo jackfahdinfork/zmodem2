@@ -24,6 +24,9 @@ struct Arguments {
     /// device file [default: /dev/ttyS0]
     #[argh(option, short = 'p', default = "String::from(\"/dev/ttyS0\")")]
     port: String,
+    /// disable progress bars
+    #[argh(switch)]
+    no_progress: bool,
     /// list of files
     #[argh(positional)]
     paths: Vec<String>,
@@ -96,7 +99,7 @@ fn main() -> anyhow::Result<()> {
 
     let mut port: Box<dyn ReadWrite> = Box::new(port_file);
 
-    let show_progress = std::io::stderr().is_terminal();
+    let show_progress = !args.no_progress && std::io::stderr().is_terminal();
     let mut sender =
         zmodem2::Sender::new().map_err(|e| anyhow::anyhow!("ZMODEM error: {:#}", e))?;
     let mut file_iter = args.paths.iter();

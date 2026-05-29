@@ -27,6 +27,9 @@ struct Arguments {
     /// overwrite existing destination files
     #[argh(switch)]
     overwrite: bool,
+    /// disable progress bars
+    #[argh(switch)]
+    no_progress: bool,
     /// download directory
     #[argh(positional)]
     path: String,
@@ -75,7 +78,7 @@ fn main() -> anyhow::Result<()> {
 
     let mut port: Box<dyn ReadWrite> = Box::new(port_file);
 
-    let show_progress = std::io::stderr().is_terminal();
+    let show_progress = !args.no_progress && std::io::stderr().is_terminal();
     let mut receiver =
         zmodem2::Receiver::new().map_err(|e| anyhow::anyhow!("ZMODEM error: {:#}", e))?;
     let dest_dir = PathBuf::from(&args.path);
