@@ -24,6 +24,9 @@ struct Arguments {
     /// device file [default: /dev/ttyS0]
     #[argh(option, short = 'p', default = "String::from(\"/dev/ttyS0\")")]
     port: String,
+    /// overwrite existing destination files
+    #[argh(switch)]
+    overwrite: bool,
     /// download directory
     #[argh(positional)]
     path: String,
@@ -169,7 +172,17 @@ fn main() -> anyhow::Result<()> {
                     if name != current_filename.as_slice() {
                         let received_filename = filename_from_u8(name)?;
                         let path = dest_dir.join(received_filename);
-                        let file = File::create(&path)
+
+                        let mut options = OpenOptions::new();
+                        options.write(true);
+                        if args.overwrite {
+                            options.create(true).truncate(true);
+                        } else {
+                            options.create_new(true);
+                        }
+
+                        let file = options
+                            .open(&path)
                             .with_context(|| format!("could not create '{}'", path.display()))?;
 
                         let pb = if show_progress {
