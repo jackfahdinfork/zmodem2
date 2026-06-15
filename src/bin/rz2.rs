@@ -17,6 +17,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::thread::sleep;
 use std::time::Duration;
+use zmodem2::{Action, Event};
 
 #[derive(FromArgs, Debug)]
 /// Receive files using the ZMODEM protocol.
@@ -94,49 +95,9 @@ fn main() -> anyhow::Result<()> {
     let mut input_offset: usize = 0;
     let mut session_done = false;
 
-    while !session_done || !receiver.drain_outgoing().is_empty() {
+    loop {
         let mut progressed = false;
-
-        if !receiver.drain_outgoing().is_empty() {
-            match port.write(receiver.drain_outgoing()) {
-                Ok(0) => {}
-                Ok(n) => {
-                    receiver.advance_outgoing(n);
-                    progressed = true;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) => bail!("wire write failed: {e}"),
-            }
-        }
-
-        if !receiver.drain_file().is_empty() {
-            if let Some((file, pb)) = open_files.get_mut(&current_filename) {
-                match file.write(receiver.drain_file()) {
-                    Ok(0) => {}
-                    Ok(n) => {
-                        receiver
-                            .advance_file(n)
-                            .map_err(|e| anyhow::anyhow!("ZMODEM error: {:#}", e))?;
-                        pb.inc(n as u64);
-                        progressed = true;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(e) => bail!("file write failed: {e}"),
-                }
-            } else {
-                match sink.write(receiver.drain_file()) {
-                    Ok(0) => {}
-                    Ok(n) => {
-                        receiver
-                            .advance_file(n)
-                            .map_err(|e| anyhow::anyhow!("ZMODEM error: {:#}", e))?;
-                        progressed = true;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(e) => bail!("file write failed: {e}"),
-                }
-            }
-        }
+        let mut idle = false;
 
         match port.read(&mut wire_buf) {
             Ok(0) => {}
@@ -148,80 +109,126 @@ fn main() -> anyhow::Result<()> {
             Err(e) => bail!("wire read failed: {e}"),
         }
 
-        if receiver.drain_outgoing().is_empty()
-            && receiver.drain_file().is_empty()
-            && input_offset < input_buf.len()
-        {
-            let consumed = receiver
-                .feed_incoming(&input_buf[input_offset..])
-                .map_err(|e| anyhow::anyhow!("ZMODEM error: {:#}", e))?;
-            if consumed > 0 {
-                input_offset += consumed;
-                progressed = true;
-                if input_offset == input_buf.len() {
-                    input_buf.clear();
-                    input_offset = 0;
-                } else if input_offset > 4096 {
-                    input_buf.drain(..input_offset);
-                    input_offset = 0;
+        match receiver.poll() {
+            Action::WriteWire(bytes) => match port.write(bytes) {
+                Ok(0) => {}
+                Ok(n) => {
+                    receiver.wire_written(n);
+                    progressed = true;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => bail!("wire write failed: {e}"),
+            },
+            Action::WriteFile(bytes) => {
+                if let Some((file, pb)) = open_files.get_mut(&current_filename) {
+                    match file.write(bytes) {
+                        Ok(0) => {}
+                        Ok(n) => {
+                            receiver
+                                .file_written(n)
+                                .map_err(|e| anyhow::anyhow!("ZMODEM error: {:#}", e))?;
+                            pb.inc(n as u64);
+                            progressed = true;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(e) => bail!("file write failed: {e}"),
+                    }
+                } else {
+                    match sink.write(bytes) {
+                        Ok(0) => {}
+                        Ok(n) => {
+                            receiver
+                                .file_written(n)
+                                .map_err(|e| anyhow::anyhow!("ZMODEM error: {:#}", e))?;
+                            progressed = true;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(e) => bail!("file write failed: {e}"),
+                    }
                 }
             }
+            Action::Event(event) => {
+                progressed = true;
+                match event {
+                    Event::FileStarted(info) => {
+                        if info.name != current_filename.as_slice() {
+                            let received_filename = filename_from_u8(info.name)?;
+                            let path = dest_dir.join(received_filename);
+
+                            let mut options = OpenOptions::new();
+                            options.write(true);
+                            if args.overwrite {
+                                options.create(true).truncate(true);
+                            } else {
+                                options.create_new(true);
+                            }
+
+                            let file = options.open(&path).with_context(|| {
+                                format!("could not create '{}'", path.display())
+                            })?;
+
+                            let size = info.size.map(|p| p.get()).unwrap_or(0);
+                            let pb = if show_progress {
+                                let pb = ProgressBar::new(u64::from(size));
+                                pb.set_style(
+                                    ProgressStyle::default_bar()
+                                        .template(
+                                            "{spinner} [{elapsed_precise}] {msg} [{bar:40}] {bytes}/{total_bytes} ({eta})",
+                                        )?
+                                        .progress_chars("=>-"),
+                                );
+                                pb.set_message(format!("Receiving {}", path.display()));
+                                pb
+                            } else {
+                                ProgressBar::hidden()
+                            };
+
+                            open_files.insert(info.name.to_vec(), (file, pb));
+                            current_filename = info.name.to_vec();
+                        }
+                    }
+                    Event::FileCompleted => {
+                        if let Some((_file, pb)) = open_files.remove(&current_filename) {
+                            if show_progress {
+                                pb.finish_and_clear();
+                            } else {
+                                pb.finish();
+                            }
+                        }
+                        current_filename.clear();
+                    }
+                    Event::SessionCompleted => {
+                        session_done = true;
+                    }
+                    Event::Aborted => bail!("ZMODEM session aborted"),
+                    _ => {}
+                }
+            }
+            Action::ReadFile { .. } => unreachable!("receiver never reads files"),
+            Action::Idle => {
+                idle = true;
+                if input_offset < input_buf.len() {
+                    let consumed = receiver
+                        .submit_wire(&input_buf[input_offset..])
+                        .map_err(|e| anyhow::anyhow!("ZMODEM error: {:#}", e))?;
+                    if consumed > 0 {
+                        input_offset += consumed;
+                        progressed = true;
+                        if input_offset == input_buf.len() {
+                            input_buf.clear();
+                            input_offset = 0;
+                        } else if input_offset > 4096 {
+                            input_buf.drain(..input_offset);
+                            input_offset = 0;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
 
-        while let Some(event) = receiver.poll_event() {
-            match event {
-                zmodem2::ReceiverEvent::FileStart => {
-                    let name = receiver.file_name();
-                    if name != current_filename.as_slice() {
-                        let received_filename = filename_from_u8(name)?;
-                        let path = dest_dir.join(received_filename);
-
-                        let mut options = OpenOptions::new();
-                        options.write(true);
-                        if args.overwrite {
-                            options.create(true).truncate(true);
-                        } else {
-                            options.create_new(true);
-                        }
-
-                        let file = options
-                            .open(&path)
-                            .with_context(|| format!("could not create '{}'", path.display()))?;
-
-                        let pb = if show_progress {
-                            let pb = ProgressBar::new(u64::from(receiver.file_size()));
-                            pb.set_style(
-                                ProgressStyle::default_bar()
-                                    .template(
-                                        "{spinner} [{elapsed_precise}] {msg} [{bar:40}] {bytes}/{total_bytes} ({eta})",
-                                    )?
-                                    .progress_chars("=>-"),
-                            );
-                            pb.set_message(format!("Receiving {}", path.display()));
-                            pb
-                        } else {
-                            ProgressBar::hidden()
-                        };
-
-                        open_files.insert(name.to_vec(), (file, pb));
-                        current_filename = name.to_vec();
-                    }
-                }
-                zmodem2::ReceiverEvent::FileComplete => {
-                    if let Some((_file, pb)) = open_files.remove(&current_filename) {
-                        if show_progress {
-                            pb.finish_and_clear();
-                        } else {
-                            pb.finish();
-                        }
-                    }
-                    current_filename.clear();
-                }
-                zmodem2::ReceiverEvent::SessionComplete => {
-                    session_done = true;
-                }
-                zmodem2::ReceiverEvent::Aborted => bail!("ZMODEM session aborted"),
-            }
+        if session_done && idle {
+            break;
         }
 
         if !progressed {

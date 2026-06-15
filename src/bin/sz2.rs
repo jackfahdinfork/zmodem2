@@ -17,6 +17,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::thread::sleep;
 use std::time::Duration;
+use zmodem2::{Action, Event, FileInfo, Position};
 
 #[derive(FromArgs, Debug)]
 /// Sends files using the ZMODEM protocol.
@@ -108,7 +109,7 @@ fn main() -> anyhow::Result<()> {
     let (file, pb, filename_str, filename_u8, size_u32) =
         prepare_send_file(first_path, show_progress)?;
     sender
-        .start_file(&filename_u8, size_u32)
+        .start_file(FileInfo::new(&filename_u8, Some(Position::new(size_u32))))
         .map_err(|e| anyhow::anyhow!("ZMODEM error: {:#}", e))?;
 
     let mut current_file = Some(file);
@@ -120,53 +121,9 @@ fn main() -> anyhow::Result<()> {
     let mut file_buf: Vec<u8> = vec![0u8; 1024];
     let mut session_done = false;
 
-    while !session_done || !sender.drain_outgoing().is_empty() {
+    loop {
         let mut progressed = false;
-
-        if !sender.drain_outgoing().is_empty() {
-            match port.write(sender.drain_outgoing()) {
-                Ok(0) => {}
-                Ok(n) => {
-                    sender.advance_outgoing(n);
-                    progressed = true;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) => bail!("wire write failed: {e}"),
-            }
-        }
-
-        if sender.drain_outgoing().is_empty() {
-            if let Some(request) = sender.poll_file() {
-                let file = current_file
-                    .as_mut()
-                    .context("no active file for data request")?;
-                file.seek(SeekFrom::Start(u64::from(request.offset)))?;
-                if request.len > file_buf.len() {
-                    file_buf.resize(request.len, 0);
-                }
-                let mut read_total = 0;
-                while read_total < request.len {
-                    let n = file.read(&mut file_buf[read_total..request.len])?;
-                    if n == 0 {
-                        break;
-                    }
-                    read_total += n;
-                }
-                if read_total == 0 && request.len > 0 {
-                    bail!("unexpected EOF while reading '{}'", current_filename);
-                }
-                sender
-                    .feed_file(&file_buf[..read_total])
-                    .map_err(|e| anyhow::anyhow!("ZMODEM error: {:#}", e))?;
-                if let Some(pb) = current_pb.as_ref() {
-                    let next_pos = u64::from(request.offset) + read_total as u64;
-                    if next_pos > pb.position() {
-                        pb.set_position(next_pos);
-                    }
-                }
-                progressed = true;
-            }
-        }
+        let mut idle = false;
 
         match port.read(&mut wire_buf) {
             Ok(0) => {}
@@ -178,56 +135,110 @@ fn main() -> anyhow::Result<()> {
             Err(e) => bail!("wire read failed: {e}"),
         }
 
-        if sender.drain_outgoing().is_empty() && input_offset < input_buf.len() {
-            let consumed = sender
-                .feed_incoming(&input_buf[input_offset..])
-                .map_err(|e| anyhow::anyhow!("ZMODEM error: {:#}", e))?;
-            if consumed > 0 {
-                input_offset += consumed;
-                progressed = true;
-                if input_offset == input_buf.len() {
-                    input_buf.clear();
-                    input_offset = 0;
-                } else if input_offset > 4096 {
-                    input_buf.drain(..input_offset);
-                    input_offset = 0;
+        match sender.poll() {
+            Action::WriteWire(bytes) => match port.write(bytes) {
+                Ok(0) => {}
+                Ok(n) => {
+                    sender.wire_written(n);
+                    progressed = true;
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => bail!("wire write failed: {e}"),
+            },
+            Action::ReadFile { offset, max_len } => {
+                let file = current_file
+                    .as_mut()
+                    .context("no active file for data request")?;
+                file.seek(SeekFrom::Start(u64::from(offset.get())))?;
+                if max_len > file_buf.len() {
+                    file_buf.resize(max_len, 0);
+                }
+                let mut read_total = 0;
+                while read_total < max_len {
+                    let n = file.read(&mut file_buf[read_total..max_len])?;
+                    if n == 0 {
+                        break;
+                    }
+                    read_total += n;
+                }
+                if read_total == 0 && max_len > 0 {
+                    bail!("unexpected EOF while reading '{}'", current_filename);
+                }
+                sender
+                    .submit_file(&file_buf[..read_total])
+                    .map_err(|e| anyhow::anyhow!("ZMODEM error: {:#}", e))?;
+                if let Some(pb) = current_pb.as_ref() {
+                    let next_pos = u64::from(offset.get()) + read_total as u64;
+                    if next_pos > pb.position() {
+                        pb.set_position(next_pos);
+                    }
+                }
+                progressed = true;
             }
-        }
+            Action::Event(event) => {
+                progressed = true;
+                match event {
+                    Event::FileCompleted => {
+                        if let Some(pb) = current_pb.take() {
+                            if show_progress {
+                                pb.finish_and_clear();
+                            } else {
+                                pb.finish();
+                                eprintln!("Sent {}", current_filename);
+                            }
+                        }
+                        current_file = None;
 
-        if let Some(event) = sender.poll_event() {
-            match event {
-                zmodem2::SenderEvent::FileComplete => {
-                    if let Some(pb) = current_pb.take() {
-                        if show_progress {
-                            pb.finish_and_clear();
+                        if let Some(next_path) = file_iter.next() {
+                            let (file, pb, filename_str, filename_u8, size_u32) =
+                                prepare_send_file(next_path, show_progress)?;
+                            sender
+                                .start_file(FileInfo::new(
+                                    &filename_u8,
+                                    Some(Position::new(size_u32)),
+                                ))
+                                .map_err(|e| anyhow::anyhow!("ZMODEM error: {:#}", e))?;
+                            current_file = Some(file);
+                            current_pb = Some(pb);
+                            current_filename = filename_str;
                         } else {
-                            pb.finish();
-                            eprintln!("Sent {}", current_filename);
+                            sender
+                                .finish()
+                                .map_err(|e| anyhow::anyhow!("ZMODEM error: {:#}", e))?;
                         }
                     }
-                    current_file = None;
-
-                    if let Some(next_path) = file_iter.next() {
-                        let (file, pb, filename_str, filename_u8, size_u32) =
-                            prepare_send_file(next_path, show_progress)?;
-                        sender
-                            .start_file(&filename_u8, size_u32)
-                            .map_err(|e| anyhow::anyhow!("ZMODEM error: {:#}", e))?;
-                        current_file = Some(file);
-                        current_pb = Some(pb);
-                        current_filename = filename_str;
-                    } else {
-                        sender
-                            .finish_session()
-                            .map_err(|e| anyhow::anyhow!("ZMODEM error: {:#}", e))?;
+                    Event::SessionCompleted => {
+                        session_done = true;
+                    }
+                    Event::Aborted => bail!("ZMODEM session aborted"),
+                    _ => {}
+                }
+            }
+            Action::WriteFile(_) => unreachable!("sender never writes files"),
+            Action::Idle => {
+                idle = true;
+                if input_offset < input_buf.len() {
+                    let consumed = sender
+                        .submit_wire(&input_buf[input_offset..])
+                        .map_err(|e| anyhow::anyhow!("ZMODEM error: {:#}", e))?;
+                    if consumed > 0 {
+                        input_offset += consumed;
+                        progressed = true;
+                        if input_offset == input_buf.len() {
+                            input_buf.clear();
+                            input_offset = 0;
+                        } else if input_offset > 4096 {
+                            input_buf.drain(..input_offset);
+                            input_offset = 0;
+                        }
                     }
                 }
-                zmodem2::SenderEvent::SessionComplete => {
-                    session_done = true;
-                }
-                zmodem2::SenderEvent::Aborted => bail!("ZMODEM session aborted"),
             }
+            _ => {}
+        }
+
+        if session_done && idle {
+            break;
         }
 
         if !progressed {

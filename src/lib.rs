@@ -9,9 +9,9 @@ use std::io::{stdin, stdout, Read as StdRead, Stdin, Stdout, Write as StdWrite};
 pub use serial::configure_nonblocking;
 pub use serial::configure_raw_mode;
 
-pub trait ReadWrite: zmodem2::Read + zmodem2::Write + StdRead + StdWrite {}
+pub trait ReadWrite: StdRead + StdWrite {}
 
-impl<T: zmodem2::Read + zmodem2::Write + StdRead + StdWrite> ReadWrite for T {}
+impl<T: StdRead + StdWrite> ReadWrite for T {}
 
 pub struct CombinedStdInOut {
     stdin: Stdin,
