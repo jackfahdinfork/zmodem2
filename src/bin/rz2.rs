@@ -32,9 +32,12 @@ struct Arguments {
     /// disable progress bars
     #[argh(switch)]
     no_progress: bool,
+    /// print version information and exit
+    #[argh(switch)]
+    version: bool,
     /// download directory
     #[argh(positional)]
-    path: String,
+    path: Option<String>,
 }
 
 #[cfg(unix)]
@@ -68,6 +71,11 @@ fn filename_from_u8(bytes: &[u8]) -> anyhow::Result<OsString> {
 
 fn main() -> anyhow::Result<()> {
     let args: Arguments = argh::from_env();
+    if args.version {
+        println!(concat!(env!("CARGO_BIN_NAME"), " ", env!("CARGO_PKG_VERSION")));
+        return Ok(());
+    }
+    let download_dir = args.path.as_deref().context("missing download directory")?;
 
     let mut port: Box<dyn ReadWrite> = match &args.port {
         Some(path) => {
@@ -91,7 +99,7 @@ fn main() -> anyhow::Result<()> {
     let show_progress = !args.no_progress && std::io::stderr().is_terminal();
     let mut receiver =
         zmodem2::Receiver::new().map_err(|e| anyhow::anyhow!("ZMODEM error: {:#}", e))?;
-    let dest_dir = PathBuf::from(&args.path);
+    let dest_dir = PathBuf::from(download_dir);
     if !dest_dir.is_dir() {
         bail!("'{}' is not a directory", dest_dir.display());
     }

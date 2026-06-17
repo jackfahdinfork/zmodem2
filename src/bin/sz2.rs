@@ -29,6 +29,9 @@ struct Arguments {
     /// disable progress bars
     #[argh(switch)]
     no_progress: bool,
+    /// print version information and exit
+    #[argh(switch)]
+    version: bool,
     /// list of files
     #[argh(positional)]
     paths: Vec<String>,
@@ -86,6 +89,10 @@ fn prepare_send_file(
 
 fn main() -> anyhow::Result<()> {
     let args: Arguments = argh::from_env();
+    if args.version {
+        println!(concat!(env!("CARGO_BIN_NAME"), " ", env!("CARGO_PKG_VERSION")));
+        return Ok(());
+    }
     if args.paths.is_empty() {
         std::process::exit(2);
     }
