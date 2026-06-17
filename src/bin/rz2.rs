@@ -104,7 +104,7 @@ fn main() -> anyhow::Result<()> {
         bail!("'{}' is not a directory", dest_dir.display());
     }
 
-    let mut open_files: HashMap<Vec<u8>, (File, ProgressBar)> = HashMap::new();
+    let mut open_files: HashMap<Vec<u8>, (File, ProgressBar, PathBuf)> = HashMap::new();
     let mut current_filename = vec![];
     let mut sink = std::io::sink();
     let mut wire_buf = [0u8; 4096];
@@ -137,7 +137,7 @@ fn main() -> anyhow::Result<()> {
                 Err(e) => bail!("wire write failed: {e}"),
             },
             Action::WriteFile(bytes) => {
-                if let Some((file, pb)) = open_files.get_mut(&current_filename) {
+                if let Some((file, pb, _path)) = open_files.get_mut(&current_filename) {
                     match file.write(bytes) {
                         Ok(0) => {}
                         Ok(n) => {
@@ -200,16 +200,17 @@ fn main() -> anyhow::Result<()> {
                                 ProgressBar::hidden()
                             };
 
-                            open_files.insert(info.name.to_vec(), (file, pb));
+                            open_files.insert(info.name.to_vec(), (file, pb, path));
                             current_filename = info.name.to_vec();
                         }
                     }
                     Event::FileCompleted => {
-                        if let Some((_file, pb)) = open_files.remove(&current_filename) {
+                        if let Some((_file, pb, path)) = open_files.remove(&current_filename) {
                             if show_progress {
                                 pb.finish_and_clear();
                             } else {
                                 pb.finish();
+                                eprintln!("Received {}", path.display());
                             }
                         }
                         current_filename.clear();
@@ -253,7 +254,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    for (_filename, (_file, pb)) in open_files.iter() {
+    for (_filename, (_file, pb, _path)) in open_files.iter() {
         if !pb.is_finished() {
             if show_progress {
                 pb.finish_and_clear();
