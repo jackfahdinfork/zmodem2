@@ -12,6 +12,7 @@ use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsFd;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -22,9 +23,9 @@ use zmodem2::{Action, Event, FileInfo, Position};
 #[derive(FromArgs, Debug)]
 /// Sends files using the ZMODEM protocol.
 struct Arguments {
-    /// device file [default: /dev/ttyS0]
-    #[argh(option, short = 'p', default = "String::from(\"/dev/ttyS0\")")]
-    port: String,
+    /// device file [default: stdin/stdout]
+    #[argh(option, short = 'p')]
+    port: Option<String>,
     /// disable progress bars
     #[argh(switch)]
     no_progress: bool,
@@ -89,16 +90,24 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(2);
     }
 
-    let port_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&args.port)
-        .with_context(|| format!("'{}'", args.port))?;
-
-    lrzsz2::configure_raw_mode(&port_file).ok();
-    lrzsz2::configure_nonblocking(&port_file).ok();
-
-    let mut port: Box<dyn ReadWrite> = Box::new(port_file);
+    let mut port: Box<dyn ReadWrite> = match &args.port {
+        Some(path) => {
+            let port_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .with_context(|| format!("'{}'", path))?;
+            lrzsz2::configure_raw_mode(port_file.as_fd()).ok();
+            lrzsz2::configure_nonblocking(port_file.as_fd()).ok();
+            Box::new(port_file)
+        }
+        None => {
+            let stdin = std::io::stdin();
+            lrzsz2::configure_raw_mode(stdin.as_fd()).ok();
+            lrzsz2::configure_nonblocking(stdin.as_fd()).ok();
+            Box::new(lrzsz2::CombinedStdInOut::new())
+        }
+    };
 
     let show_progress = !args.no_progress && std::io::stderr().is_terminal();
     let mut sender =
