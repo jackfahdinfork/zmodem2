@@ -35,7 +35,7 @@ struct Arguments {
     /// print version information and exit
     #[argh(switch)]
     version: bool,
-    /// download directory
+    /// download directory [default: current directory]
     #[argh(positional)]
     path: Option<String>,
 }
@@ -75,7 +75,7 @@ fn main() -> anyhow::Result<()> {
         println!(concat!(env!("CARGO_BIN_NAME"), " ", env!("CARGO_PKG_VERSION")));
         return Ok(());
     }
-    let download_dir = args.path.as_deref().context("missing download directory")?;
+    let download_dir = args.path.as_deref().unwrap_or(".");
 
     let mut port: Box<dyn ReadWrite> = match &args.port {
         Some(path) => {
