@@ -44,6 +44,7 @@ pub struct Sender {
     finish_requested: bool,
     streaming_window: usize,
     rx_nonstop: bool,
+    last_acked_offset: Option<Position>,
 }
 
 impl Sender {
@@ -71,6 +72,7 @@ impl Sender {
             finish_requested: false,
             streaming_window: SUBPACKET_PER_ACK,
             rx_nonstop: false,
+            last_acked_offset: None,
         };
         sender.queue_zrqinit()?;
         Ok(sender)
@@ -130,6 +132,7 @@ impl Sender {
         self.pending_request = None;
         self.frame_remaining = 0;
         self.frame_needs_header = false;
+        self.last_acked_offset = None;
 
         if self.state == SenderPhase::ReadyForFile {
             if self.outgoing() {
@@ -275,6 +278,18 @@ impl Sender {
         }
     }
 
+    /// Returns the byte offset from the most recent `ZACK` received for the
+    /// current or most recently completed file.
+    ///
+    /// Returns `None` until the remote end has acknowledged data for the
+    /// file. The value is reset when [`Sender::start_file`] accepts a new
+    /// file. This is the last value observed, rather than the greatest value
+    /// observed, so it may move backwards.
+    #[must_use]
+    pub const fn last_acked_offset(&self) -> Option<Position> {
+        self.last_acked_offset
+    }
+
     /// Signals that the protocol response timeout expired.
     ///
     /// While still waiting for the receiver to initialize, this re-queues the
@@ -406,7 +421,13 @@ impl Sender {
     fn handle_header(&mut self, header: Header) -> Result<(), Error> {
         match header.frame() {
             Frame::ZRINIT => self.on_zrinit(header),
-            Frame::ZRPOS | Frame::ZACK => self.on_zrpos(header.count()),
+            Frame::ZRPOS => self.on_zrpos(header.count()),
+            Frame::ZACK => {
+                if self.state == SenderPhase::WaitFileAck {
+                    self.last_acked_offset = Some(Position::new(header.count()));
+                }
+                self.on_zrpos(header.count())
+            }
             Frame::ZSKIP => {
                 self.on_zskip();
                 Ok(())

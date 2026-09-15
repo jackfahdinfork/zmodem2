@@ -416,6 +416,41 @@ fn test_sender_resumes_from_zrpos() {
 }
 
 #[test]
+fn test_sender_reports_last_acked_offset() {
+    let mut sender = Sender::new().unwrap();
+    drain_wire_sender(&mut sender);
+    assert_eq!(sender.last_acked_offset(), None);
+
+    sender
+        .start_file(FileInfo::new(b"progress.bin", Some(Position::new(16))))
+        .unwrap();
+    let zrinit = write_header(Header::new(Encoding::ZHEX, Frame::ZRINIT, [0; 4]));
+    assert!(sender.submit_wire(&zrinit).unwrap() > 0);
+    drain_wire_sender(&mut sender);
+
+    let zrpos = write_header(Header::new(Encoding::ZHEX, Frame::ZRPOS, [0; 4]));
+    assert!(sender.submit_wire(&zrpos).unwrap() > 0);
+    assert_eq!(sender.last_acked_offset(), None);
+
+    sender.submit_file(&[0; 16]).unwrap();
+    drain_wire_sender(&mut sender);
+    let zack = write_header(Header::new(
+        Encoding::ZHEX,
+        Frame::ZACK,
+        16u32.to_le_bytes(),
+    ));
+    assert!(sender.submit_wire(&zack).unwrap() > 0);
+    assert_eq!(sender.last_acked_offset(), Some(Position::new(16)));
+
+    drain_wire_sender(&mut sender);
+    assert!(sender.submit_wire(&zrinit).unwrap() > 0);
+    sender
+        .start_file(FileInfo::new(b"next.bin", Some(Position::new(1))))
+        .unwrap();
+    assert_eq!(sender.last_acked_offset(), None);
+}
+
+#[test]
 fn test_sender_skips_file_on_zskip() {
     let mut sender = Sender::new().unwrap();
     drain_wire_sender(&mut sender);
