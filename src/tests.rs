@@ -838,11 +838,22 @@ fn run_full_transfer(contents: &[u8]) -> Vec<u8> {
 /// and every byte the sender put on the wire; `escape_control` makes the
 /// receiver ask for ESCCTL.
 fn run_transfer_capturing(contents: &[u8], escape_control: bool) -> (Vec<u8>, Vec<u8>) {
+    run_transfer_escaping(contents, escape_control, false)
+}
+
+/// As [`run_transfer_capturing`], with `sender_escapes` making the sender
+/// escape control characters whatever the receiver asks for.
+fn run_transfer_escaping(
+    contents: &[u8],
+    escape_control: bool,
+    sender_escapes: bool,
+) -> (Vec<u8>, Vec<u8>) {
     let mut sender = Sender::new().unwrap();
     let mut receiver = Receiver::new().unwrap();
     if escape_control {
         receiver.set_escape_control(true).unwrap();
     }
+    sender.set_escape_control(sender_escapes);
     let mut sent_wire: Vec<u8> = Vec::new();
     sender
         .start_file(FileInfo::new(
@@ -1035,6 +1046,16 @@ fn test_escctl_is_advertised_in_zrinit() {
         Err(Error::InvalidState),
         "changed after the ZRINIT was written"
     );
+}
+
+#[test]
+fn test_sender_escapes_without_being_asked() {
+    // lrzsz's rz asks for ESCCTL only with -e; a sender that knows the
+    // link escapes anyway, and the receiver decodes it either way
+    let contents: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+    let (got, wire) = run_transfer_escaping(&contents, false, true);
+    assert_eq!(got, contents);
+    assert_controls_escaped(&wire);
 }
 
 #[test]

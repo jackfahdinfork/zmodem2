@@ -44,9 +44,12 @@ pub struct Sender {
     finish_requested: bool,
     streaming_window: usize,
     rx_nonstop: bool,
-    /// The receiver's ZRINIT asked for ESCCTL: every control character
-    /// goes out escaped.
+    /// The receiver's ZRINIT asked for ESCCTL, or the caller asked for it
+    /// with `set_escape_control`: every control character goes out
+    /// escaped.
     escape_control: bool,
+    /// Escape control characters whatever the receiver asks for.
+    force_escape_control: bool,
 }
 
 impl Sender {
@@ -75,6 +78,7 @@ impl Sender {
             streaming_window: SUBPACKET_PER_ACK,
             rx_nonstop: false,
             escape_control: false,
+            force_escape_control: false,
         };
         sender.queue_zrqinit()?;
         Ok(sender)
@@ -294,6 +298,22 @@ impl Sender {
         Ok(())
     }
 
+    /// Escapes every control character whether the receiver asks for it
+    /// or not (see [`Receiver::set_escape_control`](crate::Receiver::set_escape_control)).
+    ///
+    /// A receiver knows its own link, and a sender sometimes knows
+    /// better: lrzsz's `rz` asks for ESCCTL only when it is started with
+    /// `-e`, so a caller that knows the link is not transparent (Telnet
+    /// without binary mode, software flow control) can escape anyway.
+    /// The receiver does not have to know: escaped bytes are decoded by
+    /// any ZMODEM receiver.
+    pub fn set_escape_control(&mut self, escape_control: bool) {
+        self.force_escape_control = escape_control;
+        if escape_control {
+            self.escape_control = true;
+        }
+    }
+
     /// Aborts the current session.
     pub fn abort(&mut self) {
         self.state = SenderPhase::Done;
@@ -480,7 +500,7 @@ impl Sender {
         let rx_buf_size = u16::from_le_bytes([flags[0], flags[1]]) as usize;
         let caps = flags[3];
         let can_ovio = (caps & Zrinit::CANOVIO.bits()) != 0;
-        self.escape_control = (caps & Zrinit::ESCCTL.bits()) != 0;
+        self.escape_control = self.force_escape_control || (caps & Zrinit::ESCCTL.bits()) != 0;
 
         // Remember whether the streaming window governs pacing so a later
         // set_streaming_window() can recompute the cadence.
