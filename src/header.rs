@@ -73,6 +73,23 @@ impl Header {
     where
         P: Write + ?Sized,
     {
+        self.write_escaped(port, false)
+    }
+
+    /// Encodes and writes the header to the sink, escaping every control
+    /// character when the other end asked for it (ESCCTL).
+    ///
+    /// # Errors
+    ///
+    /// * [`OutOfMemory`](crate::Error::OutOfMemory) when the sink is full
+    pub(crate) fn write_escaped<P>(
+        self,
+        port: &mut P,
+        escape_control: bool,
+    ) -> Result<Option<()>, Error>
+    where
+        P: Write + ?Sized,
+    {
         if write_header_start(port, self.encoding)?.is_none() {
             return Ok(None);
         }
@@ -92,14 +109,15 @@ impl Header {
             let len = out.len() * 2;
             let hex = &mut hex_buf.get_mut(..len).ok_or(Error::UnexpectedEof)?;
             hex::encode_to_slice(&out, hex).map_err(|_| Error::OutOfMemory)?;
-            if write_slice_escaped(port, hex)?.is_none() {
+            // a hex header is plain ASCII: nothing in it is escaped
+            if write_slice_escaped(port, hex, false)?.is_none() {
                 return Ok(None);
             }
 
             if write_header_end_hex(port, self.frame)?.is_none() {
                 return Ok(None);
             }
-        } else if write_slice_escaped(port, &out)?.is_none() {
+        } else if write_slice_escaped(port, &out, escape_control)?.is_none() {
             return Ok(None);
         }
 
@@ -290,12 +308,16 @@ fn make_crc(data: &[u8], out: &mut [u8], encoding: Encoding) -> usize {
     }
 }
 
-pub(crate) fn write_slice_escaped<P>(port: &mut P, buf: &[u8]) -> Result<Option<()>, Error>
+pub(crate) fn write_slice_escaped<P>(
+    port: &mut P,
+    buf: &[u8],
+    escape_control: bool,
+) -> Result<Option<()>, Error>
 where
     P: Write + ?Sized,
 {
     for value in buf {
-        if write_byte_escaped(port, *value)?.is_none() {
+        if write_byte_escaped(port, *value, escape_control)?.is_none() {
             return Ok(None);
         }
     }
@@ -303,11 +325,21 @@ where
     Ok(Some(()))
 }
 
-pub(crate) fn write_byte_escaped<P>(port: &mut P, value: u8) -> Result<Option<()>, Error>
+pub(crate) fn write_byte_escaped<P>(
+    port: &mut P,
+    value: u8,
+    escape_control: bool,
+) -> Result<Option<()>, Error>
 where
     P: Write + ?Sized,
 {
-    let escaped = zdle::ZDLE_TABLE[value as usize];
+    let mut escaped = zdle::ZDLE_TABLE[value as usize];
+    // ESCCTL: every control character, C0 and C1, goes out escaped, as
+    // lrzsz does it. The escaped form is the byte with bit 6 set, which
+    // any receiver decodes.
+    if escape_control && value & 0x60 == 0 {
+        escaped = value ^ 0x40;
+    }
     if escaped != value && port.write_byte(ZDLE)?.is_none() {
         return Ok(None);
     }

@@ -489,3 +489,187 @@ fn test_batch_to_rz() {
         assert_files_equal(path, &received_path);
     }
 }
+
+/// Panics if the ZMODEM frames in `wire` hold a control character (C0 or
+/// C1) that is not part of the framing itself: the ZDLE of an escape
+/// pair, and the CR, LF and XON that close a hex header (read as text,
+/// never escaped). Anything before the first header is program output,
+/// such as the "rz\r" sz prints, and is skipped.
+#[cfg(has_lrzsz)]
+fn assert_controls_escaped(wire: &[u8]) {
+    const ZDLE: u8 = 0x18;
+    const XON: u8 = 0x11;
+    const HEX_HEADER: &[u8] = &[b'*', b'*', ZDLE, b'B'];
+
+    let mut i = wire
+        .windows(3)
+        .position(|w| w == [b'*', b'*', ZDLE])
+        .expect("no header on the wire");
+    while i < wire.len() {
+        let byte = wire[i];
+        if wire[i..].starts_with(HEX_HEADER) {
+            // the hex digits and the CR LF XON that close the header
+            let end = wire[i..]
+                .iter()
+                .position(|&b| b == XON)
+                .map_or(wire.len(), |p| i + p + 1);
+            i = end;
+            continue;
+        }
+        if byte == ZDLE {
+            i += 2; // the escaped byte follows
+            continue;
+        }
+        if byte == XON {
+            // lrzsz sends a bare XON after a ZCRCW subpacket; it is flow
+            // control, which a receiver skips
+            i += 1;
+            continue;
+        }
+        assert!(
+            byte & 0x60 != 0,
+            "unescaped control character {byte:#04x} at {i}"
+        );
+        i += 1;
+    }
+}
+
+/// `rz -e` asks for ESCCTL: the file still has to arrive byte for byte.
+#[test]
+#[cfg(has_lrzsz)]
+fn test_escctl_requested_by_rz() {
+    let test_files = TestFiles::new();
+    let dest_dir = tempfile::Builder::new()
+        .prefix("zmodem_test_dest_")
+        .tempdir()
+        .unwrap();
+
+    let mut rz_process = Command::new(env!("ZMODEM_RZ_BIN"))
+        .arg("-e")
+        .stdout(Stdio::piped())
+        .stdin(Stdio::piped())
+        .current_dir(dest_dir.path())
+        .spawn()
+        .unwrap();
+    let stdin = rz_process.stdin.take().unwrap();
+    let stdout = rz_process.stdout.take().unwrap();
+    set_nonblocking(stdin.as_raw_fd());
+    set_nonblocking(stdout.as_raw_fd());
+    let mut port = MockPort::new(stdout, stdin, RATE_BPS);
+
+    let path = &test_files.paths[0];
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let size = path.metadata().unwrap().len() as u32;
+    let mut file = File::open(path).unwrap();
+    let mut sender = zmodem2::Sender::new().unwrap();
+    sender
+        .start_file(FileInfo::new(name.as_bytes(), Some(Position::new(size))))
+        .unwrap();
+
+    let mut wire_buf = [0u8; 4096];
+    let mut input_buf: Vec<u8> = Vec::new();
+    let mut file_buf = [0u8; 1024];
+    let mut sent_wire: Vec<u8> = Vec::new();
+    let mut session_done = false;
+    let deadline = Instant::now() + Duration::from_secs(60);
+
+    while !session_done {
+        assert!(Instant::now() < deadline, "the transfer did not finish");
+        match port.read(&mut wire_buf) {
+            Ok(n) => input_buf.extend_from_slice(&wire_buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("wire read failed: {e}"),
+        }
+        match sender.poll() {
+            Action::WriteWire(bytes) => match port.write(bytes) {
+                Ok(n) => {
+                    sent_wire.extend_from_slice(&bytes[..n]);
+                    sender.wire_written(n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("wire write failed: {e}"),
+            },
+            Action::ReadFile { offset, max_len } => {
+                file.seek(std::io::SeekFrom::Start(u64::from(offset.get())))
+                    .unwrap();
+                let n = file.read(&mut file_buf[..max_len]).unwrap();
+                sender.submit_file(&file_buf[..n]).unwrap();
+            }
+            Action::Event(Event::FileCompleted) => sender.finish().unwrap(),
+            Action::Event(Event::SessionCompleted) => session_done = true,
+            Action::Event(Event::Aborted) => panic!("sender aborted"),
+            Action::Idle => {
+                if !input_buf.is_empty() {
+                    let consumed = sender.submit_wire(&input_buf).unwrap();
+                    input_buf.drain(..consumed);
+                }
+                sleep(Duration::from_millis(5));
+            }
+            _ => {}
+        }
+    }
+    rz_process.wait().unwrap();
+
+    assert_files_equal(path, &dest_dir.path().join(name));
+    assert_controls_escaped(&sent_wire);
+}
+
+/// A receiver that asks for ESCCTL: `sz` then escapes the control
+/// characters, and the file still arrives byte for byte.
+#[test]
+#[cfg(has_lrzsz)]
+fn test_escctl_requested_from_sz() {
+    let test_files = TestFiles::new();
+    let (mut sz_process, mut port) = setup_sz(&test_files);
+    let mut receiver = zmodem2::Receiver::new().unwrap();
+    receiver.set_escape_control(true).unwrap();
+
+    let mut wire_buf = [0u8; 4096];
+    let mut input_buf: Vec<u8> = Vec::new();
+    let mut read_wire: Vec<u8> = Vec::new();
+    let mut persisted: Vec<u8> = Vec::new();
+    let mut file_done = false;
+    let deadline = Instant::now() + Duration::from_secs(60);
+
+    while !file_done {
+        assert!(Instant::now() < deadline, "the first file never finished");
+        match port.read(&mut wire_buf) {
+            Ok(n) => {
+                input_buf.extend_from_slice(&wire_buf[..n]);
+                read_wire.extend_from_slice(&wire_buf[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("wire read failed: {e}"),
+        }
+        match receiver.poll() {
+            Action::WriteWire(bytes) => match port.write(bytes) {
+                Ok(n) => receiver.wire_written(n),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("wire write failed: {e}"),
+            },
+            Action::WriteFile(bytes) => {
+                persisted.extend_from_slice(bytes);
+                let n = bytes.len();
+                receiver.file_written(n).unwrap();
+            }
+            Action::Event(Event::FileCompleted) => file_done = true,
+            Action::Event(Event::Aborted) => panic!("receiver aborted"),
+            Action::Idle => {
+                if !input_buf.is_empty() {
+                    let consumed = receiver.submit_wire(&input_buf).unwrap();
+                    input_buf.drain(..consumed);
+                }
+                sleep(Duration::from_millis(5));
+            }
+            _ => {}
+        }
+    }
+
+    let expected = std::fs::read(&test_files.paths[0]).unwrap();
+    assert_eq!(persisted, expected, "the file arrived changed");
+    assert_controls_escaped(&read_wire);
+
+    // the rest of the batch is of no interest here
+    sz_process.kill().unwrap();
+    sz_process.wait().unwrap();
+}

@@ -48,6 +48,11 @@ pub struct Receiver {
     manual_accept: bool,
     zrpos_retries: u8,
     file_active: bool,
+    /// Ask the sender to escape every control character (ESCCTL).
+    escape_control: bool,
+    /// The first ZRINIT has gone out: the sender has been told what this
+    /// receiver can do, and `set_escape_control` is too late.
+    zrinit_sent: bool,
 }
 
 /// Consecutive corrupt data subpackets, without any forward progress in
@@ -121,9 +126,38 @@ impl Receiver {
             manual_accept: false,
             zrpos_retries: 0,
             file_active: false,
+            escape_control: false,
+            zrinit_sent: false,
         };
         receiver.queue_zrinit()?;
         Ok(receiver)
+    }
+
+    /// Asks the sender to escape every control character (ESCCTL in
+    /// ZRINIT).
+    ///
+    /// The default is off, which is what a transparent link wants. Turn
+    /// it on for a link that does not pass every byte through: Telnet
+    /// without binary mode changes CR, NUL and 0xFF, and a link with
+    /// software flow control eats XON and XOFF.
+    ///
+    /// Call it before the first [`poll`](Self::poll): the ZRINIT queued
+    /// at construction is rewritten, and once it has gone out the sender
+    /// has already been told.
+    ///
+    /// # Errors
+    ///
+    /// * [`InvalidState`](crate::Error::InvalidState) once the first
+    ///   ZRINIT has been written
+    /// * [`OutOfMemory`](crate::Error::OutOfMemory) when the outgoing buffer
+    ///   cannot hold the handshake
+    pub fn set_escape_control(&mut self, escape_control: bool) -> Result<(), Error> {
+        if self.zrinit_sent {
+            return Err(Error::InvalidState);
+        }
+        self.escape_control = escape_control;
+        self.outgoing.clear();
+        self.queue_zrinit()
     }
 
     /// Enables or disables manual file acceptance.
@@ -258,6 +292,9 @@ impl Receiver {
     pub fn wire_written(&mut self, n: usize) {
         let remaining = self.outgoing.len().saturating_sub(self.outgoing_offset);
         let n = min(n, remaining);
+        if n > 0 {
+            self.zrinit_sent = true;
+        }
         self.outgoing_offset += n;
         if self.outgoing_offset >= self.outgoing.len() {
             self.outgoing.clear();
@@ -407,8 +444,9 @@ impl Receiver {
 
     fn queue_zrinit(&mut self) -> Result<(), Error> {
         let (buffer_len, overlapped_io) = (self.buffer_len, self.overlapped_io);
+        let escape_control = self.escape_control;
         let mut writer = self.queue_writer()?;
-        if write_zrinit(&mut writer, buffer_len, overlapped_io)?.is_none() {
+        if write_zrinit(&mut writer, buffer_len, overlapped_io, escape_control)?.is_none() {
             return Err(Error::OutOfMemory);
         }
         Ok(())

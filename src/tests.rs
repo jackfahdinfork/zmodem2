@@ -9,7 +9,7 @@ use crate::buffer::Buffer;
 use crate::header::{Encoding, Frame, Header, Zrinit};
 use crate::receiver::MAX_ZRPOS_RETRIES;
 use crate::wire::{BufferWriter, HeaderReader, SliceReader, SubpacketType};
-use crate::{Action, Error, Event, FileInfo, Position, Receiver, Sender, ZDLE, ZPAD};
+use crate::{Action, Error, Event, FileInfo, Position, Receiver, Sender, XON, ZDLE, ZPAD};
 use rstest::rstest;
 
 fn write_header(header: Header) -> Vec<u8> {
@@ -831,8 +831,19 @@ fn test_streaming_window_applies_after_zrinit() {
 /// budget, so a protocol deadlock (for instance a dropped ZEOF) surfaces
 /// as a test failure rather than an infinite loop.
 fn run_full_transfer(contents: &[u8]) -> Vec<u8> {
+    run_transfer_capturing(contents, false).0
+}
+
+/// Runs a whole transfer in process. Returns what the receiver persisted
+/// and every byte the sender put on the wire; `escape_control` makes the
+/// receiver ask for ESCCTL.
+fn run_transfer_capturing(contents: &[u8], escape_control: bool) -> (Vec<u8>, Vec<u8>) {
     let mut sender = Sender::new().unwrap();
     let mut receiver = Receiver::new().unwrap();
+    if escape_control {
+        receiver.set_escape_control(true).unwrap();
+    }
+    let mut sent_wire: Vec<u8> = Vec::new();
     sender
         .start_file(FileInfo::new(
             b"payload.bin",
@@ -856,6 +867,7 @@ fn run_full_transfer(contents: &[u8]) -> Vec<u8> {
             Action::WriteWire(bytes) => {
                 let n = bytes.len();
                 downstream.extend_from_slice(bytes);
+                sent_wire.extend_from_slice(bytes);
                 sender.wire_written(n);
                 progressed = true;
             }
@@ -918,7 +930,7 @@ fn run_full_transfer(contents: &[u8]) -> Vec<u8> {
 
     assert!(file_done, "file transfer never completed (deadlock?)");
     assert!(session_done, "session never completed");
-    persisted
+    (persisted, sent_wire)
 }
 
 #[test]
@@ -960,4 +972,84 @@ fn test_manual_accept_at_eof_completes() {
     ));
     assert!(receiver.submit_wire(&zeof).unwrap() > 0);
     assert_eq!(receiver.poll(), Action::Event(Event::FileCompleted));
+}
+
+/// Panics if `wire` has a control character (C0 or C1) that is not part
+/// of ZMODEM's own framing: the ZDLE of an escape pair, and the CR, LF
+/// and XON that close a hex header (which stay as they are, being read
+/// as text).
+fn assert_controls_escaped(wire: &[u8]) {
+    let mut i = 0;
+    while i < wire.len() {
+        let byte = wire[i];
+        if wire[i..].starts_with(b"**\x18B") {
+            // a hex header, up to and including its XON
+            let end = wire[i..]
+                .iter()
+                .position(|&b| b == XON)
+                .map_or(wire.len(), |p| i + p + 1);
+            i = end;
+            continue;
+        }
+        if byte == ZDLE {
+            i += 2; // the escaped byte follows
+            continue;
+        }
+        if byte == XON {
+            // lrzsz sends a bare XON after a ZCRCW subpacket; it is flow
+            // control, which a receiver skips
+            i += 1;
+            continue;
+        }
+        assert!(
+            byte & 0x60 != 0,
+            "unescaped control character {byte:#04x} at {i}"
+        );
+        i += 1;
+    }
+}
+
+#[test]
+fn test_escctl_is_advertised_in_zrinit() {
+    let mut receiver = Receiver::new().unwrap();
+    receiver.set_escape_control(true).unwrap();
+    let header = match receiver.poll() {
+        Action::WriteWire(bytes) => parse_first_header(bytes),
+        other => panic!("unexpected action: {other:?}"),
+    };
+    assert_eq!(header.frame(), Frame::ZRINIT);
+    let flags = header.count().to_le_bytes();
+    assert_ne!(flags[3] & Zrinit::ESCCTL.bits(), 0, "ESCCTL not advertised");
+
+    // off by default, and refused once the ZRINIT has gone out
+    let mut receiver = Receiver::new().unwrap();
+    let header = match receiver.poll() {
+        Action::WriteWire(bytes) => parse_first_header(bytes),
+        other => panic!("unexpected action: {other:?}"),
+    };
+    let flags = header.count().to_le_bytes();
+    assert_eq!(flags[3] & Zrinit::ESCCTL.bits(), 0);
+    drain_wire_receiver(&mut receiver);
+    assert_eq!(
+        receiver.set_escape_control(true),
+        Err(Error::InvalidState),
+        "changed after the ZRINIT was written"
+    );
+}
+
+#[test]
+fn test_escctl_escapes_every_control_character() {
+    // every byte value, so that every control character occurs
+    let contents: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+
+    let (got, wire) = run_transfer_capturing(&contents, false);
+    assert_eq!(got, contents);
+    assert!(
+        wire.contains(&0x0d),
+        "without ESCCTL the data keeps its control characters"
+    );
+
+    let (got, wire) = run_transfer_capturing(&contents, true);
+    assert_eq!(got, contents, "the file survives the escaping");
+    assert_controls_escaped(&wire);
 }

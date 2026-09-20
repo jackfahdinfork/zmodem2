@@ -406,6 +406,7 @@ pub(crate) fn write_zrinit<P>(
     port: &mut P,
     buffer_len: u16,
     overlapped_io: bool,
+    escape_control: bool,
 ) -> Result<Option<()>, Error>
 where
     P: Write + ?Sized,
@@ -413,6 +414,9 @@ where
     let mut zrinit = Zrinit::CANFDX | Zrinit::CANFC32;
     if overlapped_io {
         zrinit |= Zrinit::CANOVIO;
+    }
+    if escape_control {
+        zrinit |= Zrinit::ESCCTL;
     }
     let buffer_size = buffer_len.to_le_bytes();
     Header::new(
@@ -434,12 +438,13 @@ pub(crate) fn write_subpacket<P>(
     encoding: Encoding,
     kind: SubpacketType,
     data: &[u8],
+    escape_control: bool,
 ) -> Result<Option<()>, Error>
 where
     P: Write + ?Sized,
 {
     let kind = kind as u8;
-    if write_slice_escaped(port, data)?.is_none() {
+    if write_slice_escaped(port, data, escape_control)?.is_none() {
         return Ok(None);
     }
     if port.write_byte(ZDLE)?.is_none() {
@@ -454,14 +459,14 @@ where
             crc.update(data);
             crc.update_byte(kind);
             let buf = crc.finalize().to_le_bytes();
-            write_slice_escaped(port, &buf)
+            write_slice_escaped(port, &buf, escape_control)
         }
         Encoding::ZBIN => {
             let mut crc = crc::Crc16::new();
             crc.update(data);
             crc.update_byte(kind);
             let buf = crc.finalize().to_be_bytes();
-            write_slice_escaped(port, &buf)
+            write_slice_escaped(port, &buf, escape_control)
         }
         Encoding::ZHEX => Err(Error::UnsupportedFeature),
     }
