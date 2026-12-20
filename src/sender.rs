@@ -2,95 +2,135 @@
 // Copyright (c) 2017-2020 Alexey Arbuzov
 // Copyright (c) 2023-2026 Jarkko Sakkinen
 
-//! ZMODEM sender state machine.
+//! Sending side of a session.
 
 use crate::ABORT_SEQUENCE;
 use crate::api::{Action, Event, FileInfo, Position};
 use crate::crc::{Crc, SoftwareCrc};
 use crate::error::Error;
 use crate::file::{Metadata, encode_metadata, write_zfile};
-use crate::header::{
-    Encoding, Frame, Header, ZEOF_HEADER, ZFIN_HEADER, ZNAK_HEADER, ZRQINIT_HEADER, Zrinit,
-};
+use crate::header::{Encoding, Frame, Header, ZFIN_HEADER, ZNAK_HEADER, ZRQINIT_HEADER, Zrinit};
 use crate::io::Output;
 use crate::session::{FileRequest, SenderEvent, SenderPhase};
 use crate::wire::{
     Decoder, SUBPACKET_MAX_SIZE, SUBPACKET_PER_ACK, SubpacketType, WIRE_BUF_SIZE, write_subpacket,
 };
-use core::cmp::min;
 
-/// ZMODEM sender state machine.
+/// Transfer limits negotiated in `ZRINIT`. A zero buffer length means no limit.
+struct ReceiverCaps {
+    buffer_len: u16,
+    overlapped_io: bool,
+    encoding: Encoding,
+}
+
+impl ReceiverCaps {
+    fn from_header(header: Header) -> Self {
+        let (buffer_len, flags) = header.receiver_caps();
+        Self {
+            buffer_len,
+            overlapped_io: flags.contains(Zrinit::CANOVIO),
+            encoding: if flags.contains(Zrinit::CANFC32) {
+                Encoding::ZBIN32
+            } else {
+                Encoding::ZBIN
+            },
+        }
+    }
+
+    fn packet_size(&self) -> usize {
+        match self.buffer_len {
+            0 => SUBPACKET_MAX_SIZE,
+            n => SUBPACKET_MAX_SIZE.min(usize::from(n)),
+        }
+    }
+
+    fn window(&self, streaming_window: usize) -> usize {
+        match (self.overlapped_io, self.buffer_len) {
+            (false, _) => 1,
+            (true, 0) => streaming_window,
+            (true, n) => usize::from(n) / self.packet_size(),
+        }
+    }
+}
+
+/// Sends a batch of files.
+///
+/// Offer each file with [`Sender::start_file`] and call [`Sender::finish`]
+/// after the last one. The sender requests the data with
+/// [`Action::ReadFile`] and sends it in subpackets of up to
+/// [`SUBPACKET_MAX_SIZE`](crate::SUBPACKET_MAX_SIZE) bytes, as many per
+/// acknowledgement as the receiver allows. `C` computes the checksums.
 pub struct Sender<C = SoftwareCrc> {
     crc: C,
     state: SenderPhase,
     metadata: Metadata,
     file_size: u32,
-    max_subpacket_size: usize,
-    max_subpackets_per_ack: usize,
+    caps: ReceiverCaps,
     outgoing: Output<WIRE_BUF_SIZE>,
     decoder: Decoder,
     pending_event: Option<SenderEvent>,
     pending_finish: bool,
     streaming_window: usize,
-    streaming_window_enabled: bool,
 }
 
 impl Sender {
-    /// Create a new sender instance.
+    /// Creates a sender that uses [`SoftwareCrc`] and queues `ZRQINIT`.
     ///
     /// # Errors
     ///
-    /// * [`OutOfMemory`](crate::Error::OutOfMemory) when the outgoing buffer cannot hold the handshake
+    /// Returns [`Error::OutOfMemory`] if `ZRQINIT` does not fit in the output
+    /// buffer.
     pub fn new() -> Result<Self, Error> {
         Self::with_crc(SoftwareCrc)
     }
 }
 
 impl<C: Crc> Sender<C> {
-    /// Create a sender using `crc` for all headers and subpackets.
+    /// Creates a sender that uses `crc` and queues `ZRQINIT`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::OutOfMemory`] if the handshake does not fit.
+    /// Returns [`Error::OutOfMemory`] if `ZRQINIT` does not fit in the output
+    /// buffer.
     pub fn with_crc(crc: C) -> Result<Self, Error> {
         let mut sender = Self {
             crc,
             state: SenderPhase::WaitReceiverInit,
             metadata: Metadata::new(),
             file_size: 0,
-            max_subpacket_size: SUBPACKET_MAX_SIZE,
-            max_subpackets_per_ack: SUBPACKET_PER_ACK,
+            caps: ReceiverCaps {
+                buffer_len: 0,
+                overlapped_io: false,
+                encoding: Encoding::ZBIN,
+            },
             outgoing: Output::new(),
             decoder: Decoder::new(),
             pending_event: None,
             pending_finish: false,
             streaming_window: SUBPACKET_PER_ACK,
-            streaming_window_enabled: false,
         };
         sender.queue_header(ZRQINIT_HEADER)?;
         Ok(sender)
     }
 
-    /// Set the number of subpackets per acknowledgement for a receiver
-    /// advertising `CANOVIO` and a zero buffer length. The default is ten.
-    /// A window of one waits after each subpacket. `usize::MAX` streams
-    /// through the end of the file. Bounded receivers set their own limit.
+    /// Sets the number of subpackets sent per acknowledgement to a receiver
+    /// that advertises `CANOVIO` and no buffer limit. The default is ten, and
+    /// zero counts as one. A receiver with a buffer limit sets its own.
     pub fn set_streaming_window(&mut self, subpackets: usize) {
         self.streaming_window = subpackets.max(1);
-        if self.streaming_window_enabled {
-            self.max_subpackets_per_ack = self.streaming_window;
-        }
     }
 
-    /// Offer a file before the handshake or after [`Event::FileCompleted`].
-    /// The sender copies the metadata and requests file data by offset.
+    /// Offers a file, either before the receiver has answered `ZRQINIT` or
+    /// after [`Event::FileCompleted`]. The sender copies `info`.
     ///
     /// # Errors
     ///
-    /// * [`UnsupportedFeature`](crate::Error::UnsupportedFeature) when the size is unknown
-    /// * [`Error::MalformedFileName`] for an empty name, an embedded NUL or a name over 256 bytes
-    /// * [`Backpressure`](crate::Error::Backpressure) when outgoing bytes are still pending
-    /// * [`InvalidState`](crate::Error::InvalidState) when a transfer is already in progress
+    /// - [`Error::InvalidState`] if a file is in progress or
+    ///   [`Sender::finish`] has been called.
+    /// - [`Error::Backpressure`] if output is pending.
+    /// - [`Error::UnsupportedFeature`] if `info.size` is `None`.
+    /// - [`Error::MalformedFileName`] if the name is empty, contains NUL or is
+    ///   longer than 256 bytes.
     pub fn start_file(&mut self, info: FileInfo) -> Result<(), Error> {
         if self.pending_finish
             || !self.metadata.is_empty()
@@ -112,11 +152,13 @@ impl<C: Crc> Sender<C> {
         Ok(())
     }
 
-    /// Requests to finish the session after the current file completes.
+    /// Ends the session after the current file, or now if no file is in
+    /// progress.
     ///
     /// # Errors
     ///
-    /// * [`Backpressure`](crate::Error::Backpressure) when outgoing bytes are still pending
+    /// Returns [`Error::Backpressure`] if no file is in progress and output is
+    /// pending.
     pub fn finish(&mut self) -> Result<(), Error> {
         if self.state == SenderPhase::ReadyForFile {
             self.queue_header(ZFIN_HEADER)?;
@@ -150,7 +192,7 @@ impl<C: Crc> Sender<C> {
         } else {
             SubpacketType::ZCRCG
         };
-        let encoding = Encoding::ZBIN32;
+        let encoding = self.caps.encoding;
         self.outgoing.queue(|out| {
             if request.needs_header {
                 Header::new(encoding, Frame::ZDATA, request.offset.get().to_le_bytes())
@@ -267,7 +309,7 @@ impl<C: Crc> Sender<C> {
 
     fn queue_zfile(&mut self) -> Result<(), Error> {
         self.outgoing
-            .queue(|out| write_zfile(out, &mut self.crc, Encoding::ZBIN32, &self.metadata))
+            .queue(|out| write_zfile(out, &mut self.crc, self.caps.encoding, &self.metadata))
     }
 
     fn handle_header(&mut self, header: Header) -> Result<(), Error> {
@@ -309,7 +351,12 @@ impl<C: Crc> Sender<C> {
     }
 
     fn on_zrinit(&mut self, header: Header) -> Result<(), Error> {
-        self.update_receiver_caps(header);
+        if matches!(
+            self.state,
+            SenderPhase::WaitReceiverInit | SenderPhase::ReadyForFile | SenderPhase::WaitFileDone
+        ) {
+            self.caps = ReceiverCaps::from_header(header);
+        }
         match self.state {
             SenderPhase::WaitReceiverInit => {
                 if self.metadata.is_empty() {
@@ -328,32 +375,6 @@ impl<C: Crc> Sender<C> {
         Ok(())
     }
 
-    fn update_receiver_caps(&mut self, header: Header) {
-        let flags = header.count().to_le_bytes();
-        let rx_buf_size = u16::from_le_bytes([flags[0], flags[1]]) as usize;
-        let caps = flags[3];
-        let can_ovio = (caps & Zrinit::CANOVIO.bits()) != 0;
-
-        // Receiver can receive and write data simultaneously and sender does
-        // not have to cap to its buffer size.
-        self.streaming_window_enabled = rx_buf_size == 0 && can_ovio;
-
-        if rx_buf_size == 0 {
-            self.max_subpacket_size = SUBPACKET_MAX_SIZE;
-            self.max_subpackets_per_ack = if can_ovio { self.streaming_window } else { 1 };
-            return;
-        }
-
-        self.max_subpacket_size = min(SUBPACKET_MAX_SIZE, rx_buf_size);
-        if !can_ovio {
-            self.max_subpackets_per_ack = 1;
-            return;
-        }
-
-        let subpackets = rx_buf_size / self.max_subpacket_size;
-        self.max_subpackets_per_ack = if subpackets == 0 { 1 } else { subpackets };
-    }
-
     fn on_zrpos(&mut self, offset: u32) -> Result<(), Error> {
         match self.state {
             SenderPhase::WaitReceiverInit => self.queue_header(ZRQINIT_HEADER)?,
@@ -362,12 +383,16 @@ impl<C: Crc> Sender<C> {
                     return Err(Error::MalformedFileSize);
                 }
                 if offset == self.file_size {
-                    self.queue_header(ZEOF_HEADER.with_count(offset))?;
+                    self.queue_header(Header::new(
+                        self.caps.encoding,
+                        Frame::ZEOF,
+                        offset.to_le_bytes(),
+                    ))?;
                     self.state = SenderPhase::WaitFileDone;
                 } else {
                     self.state = SenderPhase::NeedFileData(FileRequest {
                         offset: Position::new(offset),
-                        packets_left: self.max_subpackets_per_ack,
+                        packets_left: self.caps.window(self.streaming_window),
                         needs_header: true,
                     });
                 }
@@ -379,7 +404,8 @@ impl<C: Crc> Sender<C> {
 
     fn request_len(&self, offset: Position) -> usize {
         let remaining = self.file_size - offset.get();
-        self.max_subpacket_size
+        self.caps
+            .packet_size()
             .min(usize::try_from(remaining).unwrap_or(usize::MAX))
     }
 

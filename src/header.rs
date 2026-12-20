@@ -17,7 +17,6 @@ pub(crate) const HEADER_PAYLOAD_SIZE: usize = 5;
 pub(crate) const HEADER_SIZE: usize = Header::read_size(Encoding::ZHEX);
 
 pub(crate) const ZACK_HEADER: Header = Header::new(Encoding::ZHEX, Frame::ZACK, [0; 4]);
-pub(crate) const ZEOF_HEADER: Header = Header::new(Encoding::ZBIN32, Frame::ZEOF, [0; 4]);
 pub(crate) const ZFIN_HEADER: Header = Header::new(Encoding::ZHEX, Frame::ZFIN, [0; 4]);
 pub(crate) const ZNAK_HEADER: Header = Header::new(Encoding::ZHEX, Frame::ZNAK, [0; 4]);
 pub(crate) const ZRPOS_HEADER: Header = Header::new(Encoding::ZHEX, Frame::ZRPOS, [0; 4]);
@@ -89,6 +88,11 @@ impl Header {
         caps.set(Zrinit::CANOVIO, overlapped_io);
         let [lo, hi] = buffer_len.to_le_bytes();
         Self::new(Encoding::ZHEX, Frame::ZRINIT, [lo, hi, 0, caps.bits()])
+    }
+
+    pub(crate) fn receiver_caps(self) -> (u16, Zrinit) {
+        let [lo, hi, _, caps] = self.flags;
+        (u16::from_le_bytes([lo, hi]), Zrinit::from_bits_retain(caps))
     }
 
     /// Returns the header with `count` as its flags. See [`Header::count`].
