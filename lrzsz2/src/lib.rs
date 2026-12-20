@@ -28,5 +28,5 @@ pub fn progress(path: &Path, size: u64, hide: bool) -> Result<ProgressBar> {
     .progress_chars("=>-");
     Ok(ProgressBar::new(size)
         .with_style(style)
-        .with_message(path.display().to_string()))
+        .with_message(format!("{:?}", path.as_os_str())))
 }

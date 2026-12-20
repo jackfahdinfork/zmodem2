@@ -50,15 +50,15 @@ impl Upload {
         let file = options
             .open(&path)
             .with_context(|| format!("open {path:?}"))?;
-        let metadata = file.metadata()?;
-        ensure!(metadata.is_file(), "{path} is not a regular file");
+        let metadata = file.metadata().with_context(|| format!("stat {path:?}"))?;
+        ensure!(metadata.is_file(), "{path:?} is not a regular file");
         let size = u32::try_from(metadata.len())
-            .with_context(|| format!("{path} exceeds {} bytes", u32::MAX))?;
+            .with_context(|| format!("{path:?} exceeds {} bytes", u32::MAX))?;
         let name = Path::new(&path).file_name().context("missing filename")?;
         let info = FileInfo::new(name.as_encoded_bytes(), Some(Position::new(size)));
         sender
             .start_file(info)
-            .with_context(|| format!("offer {path}"))?;
+            .with_context(|| format!("offer {path:?}"))?;
         let bar = progress(Path::new(name), metadata.len(), hide)?;
         Ok(Self {
             file,
@@ -71,11 +71,13 @@ impl Upload {
     fn read(&mut self, offset: Position, data: &mut [u8]) -> Result<()> {
         let start = u64::from(offset.get());
         if self.offset != start {
-            self.file.seek(SeekFrom::Start(start))?;
+            self.file
+                .seek(SeekFrom::Start(start))
+                .with_context(|| format!("seek {:?} to {start}", self.path))?;
         }
         self.file
             .read_exact(data)
-            .with_context(|| format!("read {} at {start}", self.path))?;
+            .with_context(|| format!("read {:?} at {start}", self.path))?;
         self.offset = start + data.len() as u64;
         self.bar.set_position(self.offset);
         Ok(())

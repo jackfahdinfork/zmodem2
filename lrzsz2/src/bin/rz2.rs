@@ -85,8 +85,8 @@ impl Download {
         let path = destination(dir, info.name)?;
         ensure!(
             args.overwrite || !path.try_exists()?,
-            "{} already exists",
-            path.display()
+            "{:?} already exists",
+            path.as_os_str()
         );
         let file = NamedTempFile::new_in(dir)
             .with_context(|| format!("create file in {}", dir.display()))?;
@@ -106,12 +106,12 @@ impl Download {
         let end = self.written + bytes.len() as u64;
         ensure!(
             self.expected.is_none_or(|size| end <= size),
-            "{} exceeds advertised size",
-            self.path.display()
+            "{:?} exceeds advertised size",
+            self.path.as_os_str()
         );
         self.file
             .write_all(bytes)
-            .with_context(|| format!("write {}", self.path.display()))?;
+            .with_context(|| format!("write {:?}", self.path.as_os_str()))?;
         self.written = end;
         self.bar.set_position(end);
         Ok(())
@@ -121,20 +121,23 @@ impl Download {
         if let Some(size) = self.expected {
             ensure!(
                 self.written == size,
-                "{}: expected {size} bytes, got {}",
-                self.path.display(),
+                "{:?}: expected {size} bytes, got {}",
+                self.path.as_os_str(),
                 self.written
             );
         }
-        self.file.as_file().sync_all()?;
+        self.file
+            .as_file()
+            .sync_all()
+            .with_context(|| format!("sync {:?}", self.path.as_os_str()))?;
         if self.overwrite {
             self.file.persist(&self.path)
         } else {
             self.file.persist_noclobber(&self.path)
         }
-        .with_context(|| format!("save {}", self.path.display()))?;
+        .with_context(|| format!("save {:?}", self.path.as_os_str()))?;
         self.bar.finish_and_clear();
-        eprintln!("Received {}", self.path.display());
+        eprintln!("Received {:?}", self.path.as_os_str());
         Ok(())
     }
 }
