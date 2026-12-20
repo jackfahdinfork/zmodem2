@@ -115,7 +115,10 @@ pub enum Action<'a> {
 pub enum Event<'a> {
     /// A new incoming file started, with its advertised metadata.
     FileStarted(FileInfo<'a>),
-    /// The receiver finished this file or declined the sender's offer.
+    /// The file ended. The receiver reports it when all data has arrived, and
+    /// the sender when the receiver has acknowledged the end or skipped the
+    /// file. Use [`Sender::last_file_skipped`](crate::Sender::last_file_skipped)
+    /// to distinguish the two.
     FileCompleted,
     /// The sender wrote the final `OO` or the receiver consumed it.
     SessionCompleted,

@@ -70,6 +70,7 @@ pub struct Sender<C = SoftwareCrc> {
     decoder: Decoder,
     pending_event: Option<SenderEvent>,
     pending_finish: bool,
+    last_file_skipped: bool,
     streaming_window: usize,
 }
 
@@ -107,6 +108,7 @@ impl<C: Crc> Sender<C> {
             decoder: Decoder::new(),
             pending_event: None,
             pending_finish: false,
+            last_file_skipped: false,
             streaming_window: SUBPACKET_PER_ACK,
         };
         sender.queue_header(ZRQINIT_HEADER)?;
@@ -118,6 +120,12 @@ impl<C: Crc> Sender<C> {
     /// zero counts as one. A receiver with a buffer limit sets its own.
     pub fn set_streaming_window(&mut self, subpackets: usize) {
         self.streaming_window = subpackets.max(1);
+    }
+
+    /// Returns whether the receiver skipped the last file reported by
+    /// [`Event::FileCompleted`]. Returns `false` before the first completion.
+    pub fn last_file_skipped(&self) -> bool {
+        self.last_file_skipped
     }
 
     /// Offers a file, either before the receiver has answered `ZRQINIT` or
@@ -330,7 +338,7 @@ impl<C: Crc> Sender<C> {
                         | SenderPhase::WaitFileDone
                 ) =>
             {
-                self.complete_file()
+                self.complete_file(header.frame())
             }
             Frame::ZABORT | Frame::ZCAN => {
                 self.on_abort();
@@ -370,7 +378,7 @@ impl<C: Crc> Sender<C> {
                     self.state = SenderPhase::WaitFilePos;
                 }
             }
-            SenderPhase::WaitFileDone => self.complete_file()?,
+            SenderPhase::WaitFileDone => self.complete_file(header.frame())?,
             _ => {}
         }
         Ok(())
@@ -410,7 +418,8 @@ impl<C: Crc> Sender<C> {
             .min(usize::try_from(remaining).unwrap_or(usize::MAX))
     }
 
-    fn complete_file(&mut self) -> Result<(), Error> {
+    fn complete_file(&mut self, response: Frame) -> Result<(), Error> {
+        self.last_file_skipped = response == Frame::ZSKIP;
         self.metadata.clear();
         self.pending_event = Some(SenderEvent::FileComplete);
         self.state = SenderPhase::ReadyForFile;

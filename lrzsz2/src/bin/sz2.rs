@@ -70,6 +70,12 @@ impl<'a> Upload<'a> {
         self.bar.set_position(self.offset);
         Ok(())
     }
+
+    fn complete(self, skipped: bool) {
+        self.bar.finish_and_clear();
+        let status = if skipped { "Skipped" } else { "Sent" };
+        eprintln!("{status} {:?}", self.path);
+    }
 }
 
 fn main() -> Result<()> {
@@ -106,9 +112,10 @@ fn main() -> Result<()> {
                 sender.submit_file(data)?;
             }
             Action::Event(Event::FileCompleted) => {
-                let sent = upload.take().context("completion without a file offer")?;
-                sent.bar.finish_and_clear();
-                eprintln!("Sent {}", sent.path);
+                upload
+                    .take()
+                    .context("completion without a file offer")?
+                    .complete(sender.last_file_skipped());
                 if let Some(path) = paths.next() {
                     upload = Some(Upload::begin(&mut sender, path, args.no_progress)?);
                 } else {
