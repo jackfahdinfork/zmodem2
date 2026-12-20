@@ -39,7 +39,17 @@ struct Upload {
 
 impl Upload {
     fn begin(sender: &mut Sender, path: String, hide: bool) -> Result<Self> {
-        let file = File::open(&path).with_context(|| format!("open {path}"))?;
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            // Opening a FIFO must not wait for a writer before we can reject it.
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(nix::libc::O_NONBLOCK);
+        }
+        let file = options
+            .open(&path)
+            .with_context(|| format!("open {path:?}"))?;
         let metadata = file.metadata()?;
         ensure!(metadata.is_file(), "{path} is not a regular file");
         let size = u32::try_from(metadata.len())
