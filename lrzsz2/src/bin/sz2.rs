@@ -110,18 +110,19 @@ fn main() -> Result<()> {
     let mut wire = Wire::open(args.port.as_deref())?;
     let mut buf = [0; SUBPACKET_MAX_SIZE];
     loop {
-        match sender.poll() {
+        let result = match sender.poll() {
             Action::WriteWire(bytes) => {
                 let written = wire.write(bytes)?;
                 sender.wire_written(written);
+                continue;
             }
             Action::ReadFile { offset, max_len } => {
                 let data = &mut buf[..max_len];
                 upload
                     .as_mut()
                     .context("read without a file offer")?
-                    .read(offset, data)?;
-                sender.submit_file(data)?;
+                    .read(offset, data)
+                    .and_then(|()| sender.submit_file(data).map_err(Into::into))
             }
             Action::Event(Event::FileCompleted) => {
                 upload
@@ -129,15 +130,20 @@ fn main() -> Result<()> {
                     .context("completion without a file offer")?
                     .complete(sender.last_file_skipped());
                 if let Some(path) = paths.next() {
-                    upload = Some(Upload::begin(&mut sender, path, args.no_progress)?);
+                    Upload::begin(&mut sender, path, args.no_progress)
+                        .map(|file| upload = Some(file))
                 } else {
-                    sender.finish()?;
+                    sender.finish().map_err(Into::into)
                 }
             }
             Action::Event(Event::SessionCompleted) => return Ok(()),
             Action::Event(Event::Aborted) => bail!("peer aborted transfer"),
-            Action::Idle => wire.feed(|input| sender.submit_wire(input))?,
+            Action::Idle => wire.feed(|input| sender.submit_wire(input)),
             action => bail!("unexpected sender action: {action:?}"),
+        };
+        if let Err(err) = result {
+            sender.abort();
+            return Err(wire.cancel(sender.poll(), err));
         }
     }
 }

@@ -158,36 +158,37 @@ fn main() -> Result<()> {
     let mut receiver = Receiver::new()?;
     let mut download: Option<Download> = None;
     loop {
-        match receiver.poll() {
+        let result = match receiver.poll() {
             Action::WriteWire(bytes) => {
                 let written = wire.write(bytes)?;
                 receiver.wire_written(written);
+                continue;
             }
             Action::WriteFile(bytes) => {
-                download
-                    .as_mut()
-                    .context("data without a file offer")?
-                    .write_chunk(bytes)?;
                 let n = bytes.len();
-                receiver.file_written(n)?;
+                let file = download.as_mut().context("data without a file offer")?;
+                file.write_chunk(bytes)
+                    .and_then(|()| receiver.file_written(n).map_err(Into::into))
             }
             Action::Event(Event::FileStarted(info)) => {
                 ensure!(download.is_none(), "overlapping file offers");
-                download = Some(Download::begin(dir, info, &args)?);
+                Download::begin(dir, info, &args).map(|file| download = Some(file))
             }
-            Action::Event(Event::FileCompleted) => {
-                download
-                    .take()
-                    .context("completion without a file offer")?
-                    .complete()?;
-            }
+            Action::Event(Event::FileCompleted) => download
+                .take()
+                .context("completion without a file offer")?
+                .complete(),
             Action::Event(Event::SessionCompleted) => {
                 ensure!(download.is_none(), "session ended during file transfer");
                 return Ok(());
             }
             Action::Event(Event::Aborted) => bail!("peer aborted transfer"),
-            Action::Idle => wire.feed(|input| receiver.submit_wire(input))?,
+            Action::Idle => wire.feed(|input| receiver.submit_wire(input)),
             action => bail!("unexpected receiver action: {action:?}"),
+        };
+        if let Err(err) = result {
+            receiver.abort()?;
+            return Err(wire.cancel(receiver.poll(), err));
         }
     }
 }

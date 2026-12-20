@@ -201,6 +201,18 @@ impl Wire {
         .context("write wire data")?;
         Ok(data.len())
     }
+
+    /// Writes the action queued by `abort` and returns the original error,
+    /// adding context if the peer could not be notified.
+    pub fn cancel(&mut self, action: zmodem2::Action<'_>, cause: anyhow::Error) -> anyhow::Error {
+        let zmodem2::Action::WriteWire(bytes) = action else {
+            return cause.context("missing cancel sequence");
+        };
+        match self.write(bytes) {
+            Ok(_) => cause,
+            Err(err) => cause.context(format!("failed to cancel transfer: {err:#}")),
+        }
+    }
 }
 
 #[cfg(unix)]
