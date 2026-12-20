@@ -18,3 +18,6 @@ if [[ ${CI_WINDOWS:-0} == 1 ]]; then
     "$CARGO" clippy --locked --workspace --all-targets --target "$target" -- -D warnings
   done
 fi
+if [[ ${CI_PACKAGE:-0} == 1 ]]; then
+  ./scripts/package.sh
+fi

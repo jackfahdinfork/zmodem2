@@ -6,10 +6,14 @@ BINDIR ?= $(PREFIX)/bin
 MANDIR ?= $(PREFIX)/share/man
 INSTALL ?= install
 CARGO ?= cargo
+CARGO_ZIGBUILD ?= cargo-zigbuild
+ZIG ?= zig
+CONTAINER ?= $(if $(filter Darwin,$(shell uname -s)),container,docker)
+PLATFORMS ?=
 CARGO_TARGET_DIR ?= target
-export CARGO CI_WINDOWS CARGO_TARGET_DIR
+export CARGO CARGO_ZIGBUILD ZIG CONTAINER PLATFORMS CI_PACKAGE CI_WINDOWS CARGO_TARGET_DIR
 
-.PHONY: all help check test ci clippy format docs update install uninstall clean
+.PHONY: all help check test ci clippy format docs package update install uninstall clean
 
 all: ## Build both crates
 	$(CARGO) build --workspace --locked
@@ -37,8 +41,11 @@ docs: ## Build Rust documentation and run examples
 	$(CARGO) test --workspace --locked --doc
 	$(CARGO) test --locked -p zmodem2 --no-default-features --doc
 
-ci: ## Run CI locally
+ci: ## Run CI locally, including packages with CI_PACKAGE=1
 	./scripts/ci.sh
+
+package: ## Build selected release packages from a clean HEAD
+	./scripts/package.sh
 
 update: ## Update Cargo.lock
 	$(CARGO) update
