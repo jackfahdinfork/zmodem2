@@ -321,6 +321,7 @@ impl<C: Crc> Sender<C> {
             {
                 self.on_zrpos(header.count())
             }
+            Frame::ZNAK if self.state == SenderPhase::WaitFilePos => self.queue_zfile(),
             Frame::ZSKIP
                 if matches!(
                     self.state,
@@ -378,7 +379,7 @@ impl<C: Crc> Sender<C> {
     fn on_zrpos(&mut self, offset: u32) -> Result<(), Error> {
         match self.state {
             SenderPhase::WaitReceiverInit => self.queue_header(ZRQINIT_HEADER)?,
-            SenderPhase::WaitFilePos | SenderPhase::WaitFileAck(_) => {
+            SenderPhase::WaitFilePos | SenderPhase::WaitFileAck(_) | SenderPhase::WaitFileDone => {
                 if offset > self.file_size {
                     return Err(Error::MalformedFileSize);
                 }
