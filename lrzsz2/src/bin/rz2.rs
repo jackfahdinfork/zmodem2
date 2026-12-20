@@ -77,6 +77,7 @@ struct Download {
     bar: ProgressBar,
     expected: Option<u64>,
     written: u64,
+    overwrite: bool,
 }
 
 impl Download {
@@ -97,6 +98,7 @@ impl Download {
             bar,
             expected,
             written: 0,
+            overwrite: args.overwrite,
         })
     }
 
@@ -115,7 +117,7 @@ impl Download {
         Ok(())
     }
 
-    fn complete(self, overwrite: bool) -> Result<()> {
+    fn complete(self) -> Result<()> {
         if let Some(size) = self.expected {
             ensure!(
                 self.written == size,
@@ -125,7 +127,7 @@ impl Download {
             );
         }
         self.file.as_file().sync_all()?;
-        if overwrite {
+        if self.overwrite {
             self.file.persist(&self.path)
         } else {
             self.file.persist_noclobber(&self.path)
@@ -174,7 +176,7 @@ fn main() -> Result<()> {
                 download
                     .take()
                     .context("completion without a file offer")?
-                    .complete(args.overwrite)?;
+                    .complete()?;
             }
             Action::Event(Event::SessionCompleted) => {
                 ensure!(download.is_none(), "session ended during file transfer");

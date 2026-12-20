@@ -30,21 +30,21 @@ struct Arguments {
     paths: Vec<String>,
 }
 
-struct Upload<'a> {
+struct Upload {
     file: File,
-    path: &'a str,
+    path: String,
     offset: u64,
     bar: ProgressBar,
 }
 
-impl<'a> Upload<'a> {
-    fn begin(sender: &mut Sender, path: &'a str, hide: bool) -> Result<Self> {
-        let file = File::open(path).with_context(|| format!("open {path}"))?;
+impl Upload {
+    fn begin(sender: &mut Sender, path: String, hide: bool) -> Result<Self> {
+        let file = File::open(&path).with_context(|| format!("open {path}"))?;
         let metadata = file.metadata()?;
         ensure!(metadata.is_file(), "{path} is not a regular file");
         let size = u32::try_from(metadata.len())
             .with_context(|| format!("{path} exceeds {} bytes", u32::MAX))?;
-        let name = Path::new(path).file_name().context("missing filename")?;
+        let name = Path::new(&path).file_name().context("missing filename")?;
         let info = FileInfo::new(name.as_encoded_bytes(), Some(Position::new(size)));
         sender
             .start_file(info)
@@ -88,7 +88,7 @@ fn main() -> Result<()> {
         ));
         return Ok(());
     }
-    let mut paths = args.paths.iter();
+    let mut paths = args.paths.into_iter();
     let Some(first) = paths.next() else {
         eprintln!("sz2: specify at least one file");
         std::process::exit(2);
