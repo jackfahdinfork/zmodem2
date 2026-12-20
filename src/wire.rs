@@ -5,7 +5,7 @@
 //! Incremental ZMODEM wire codec helpers.
 
 use crate::buffer::Buffer;
-use crate::crc;
+use crate::crc::{Checksum, Crc};
 use crate::error::Error;
 use crate::header::{
     Encoding, Frame, HEADER_PAYLOAD_SIZE, HEADER_SIZE, Header, Zrinit, write_slice_escaped,
@@ -14,11 +14,12 @@ use crate::io::{Read, Write};
 use crate::zdle;
 use crate::{ZDLE, ZPAD};
 
-/// Size of the unescaped subpacket payload. The size is picked from the
-/// original ZMODEM specification.
-pub(crate) const SUBPACKET_MAX_SIZE: usize = 1024;
+/// Maximum payload in bytes for one file read or write request.
+pub const SUBPACKET_MAX_SIZE: usize = 1024;
 pub(crate) const SUBPACKET_PER_ACK: usize = 10;
-pub(crate) const MAX_HEADER_ESCAPED: usize = 128;
+// Four framing bytes and up to nine doubled bytes, or 14 hex digits
+// followed by CR, LF and XON. Also accommodates the 20-byte cancel sequence.
+pub(crate) const MAX_HEADER_ESCAPED: usize = 4 + 2 * (HEADER_PAYLOAD_SIZE + 4);
 pub(crate) const MAX_SUBPACKET_ESCAPED: usize = SUBPACKET_MAX_SIZE * 2 + 2 + 8;
 pub(crate) const WIRE_BUF_SIZE: usize = MAX_HEADER_ESCAPED + MAX_SUBPACKET_ESCAPED;
 
@@ -128,7 +129,11 @@ impl HeaderReader {
         false
     }
 
-    pub(crate) fn read<P>(&mut self, port: &mut P) -> Result<Option<Header>, Error>
+    pub(crate) fn read<P>(
+        &mut self,
+        port: &mut P,
+        crc: &mut impl Crc,
+    ) -> Result<Option<Header>, Error>
     where
         P: Read + ?Sized,
     {
@@ -183,7 +188,7 @@ impl HeaderReader {
                         return Err(Error::MalformedHeader);
                     };
 
-                    let header = match decode_header(encoding, &self.buf) {
+                    let header = match decode_header(encoding, &self.buf, crc) {
                         Ok(header) => header,
                         Err(e) => {
                             self.reset();
@@ -246,7 +251,7 @@ impl<'a, const N: usize> BufferWriter<'a, N> {
 
 impl<const N: usize> Write for BufferWriter<'_, N> {
     fn write_all(&mut self, buf: &[u8]) -> Result<Option<()>, Error> {
-        if self.buf.len() + buf.len() > self.buf.capacity() {
+        if buf.len() > self.buf.capacity() - self.buf.len() {
             return Ok(None);
         }
         self.buf
@@ -264,47 +269,30 @@ impl<const N: usize> Write for BufferWriter<'_, N> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RxCrc {
-    calc16: crc::Crc16,
-    calc32: crc::Crc32,
+    expected: Checksum,
     buf: [u8; 4],
     bytes_read: u8,
     escape_pending: bool,
 }
 
 impl RxCrc {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(expected: Checksum) -> Self {
         Self {
-            calc16: crc::Crc16::new(),
-            calc32: crc::Crc32::new(),
+            expected,
             buf: [0; 4],
             bytes_read: 0,
             escape_pending: false,
         }
     }
 
-    pub(crate) fn reset(&mut self) {
-        self.calc16 = crc::Crc16::new();
-        self.calc32 = crc::Crc32::new();
-        self.bytes_read = 0;
-        self.escape_pending = false;
-    }
-
-    pub(crate) fn update(&mut self, byte: u8, encoding: Encoding) {
-        if encoding == Encoding::ZBIN32 {
-            self.calc32.update_byte(byte);
-        } else {
-            self.calc16.update_byte(byte);
-        }
-    }
-
-    pub(crate) fn process<P: Read + ?Sized>(
+    pub(crate) fn read_and_verify<P: Read + ?Sized>(
         &mut self,
         port: &mut P,
-        encoding: Encoding,
     ) -> Result<Option<()>, Error> {
-        let crc_len = if encoding == Encoding::ZBIN32 { 4 } else { 2 };
-        while self.bytes_read < crc_len {
+        let crc_len = self.expected.as_bytes().len();
+        while usize::from(self.bytes_read) < crc_len {
             let Some(byte) = read_byte_unescaped_stateful(port, &mut self.escape_pending)? else {
                 return Ok(None);
             };
@@ -312,17 +300,7 @@ impl RxCrc {
             self.bytes_read += 1;
         }
 
-        if encoding == Encoding::ZBIN32 {
-            let expected = self.calc32.finalize().to_le_bytes();
-            if expected != self.buf {
-                return Err(Error::UnexpectedCrc32);
-            }
-        } else {
-            let expected = self.calc16.finalize().to_be_bytes();
-            if expected != [self.buf[0], self.buf[1]] {
-                return Err(Error::UnexpectedCrc16);
-            }
-        }
+        self.expected.verify(&self.buf[..crc_len])?;
         Ok(Some(()))
     }
 }
@@ -356,7 +334,11 @@ where
     Ok(Some(b))
 }
 
-pub(crate) fn decode_header(encoding: Encoding, data: &[u8]) -> Result<Header, Error> {
+pub(crate) fn decode_header(
+    encoding: Encoding,
+    data: &[u8],
+    crc: &mut impl Crc,
+) -> Result<Header, Error> {
     let mut out: Buffer<HEADER_SIZE> = Buffer::new();
     if encoding == Encoding::ZHEX {
         if data.len() % 2 != 0 {
@@ -378,17 +360,7 @@ pub(crate) fn decode_header(encoding: Encoding, data: &[u8]) -> Result<Header, E
         return Err(Error::MalformedHeader);
     }
     let (payload, crc_bytes) = out.split_at(HEADER_PAYLOAD_SIZE);
-    if encoding == Encoding::ZBIN32 {
-        let expected_crc = crc::crc32_iso_hdlc(payload).to_le_bytes();
-        if crc_bytes != &expected_crc[..crc_len] {
-            return Err(Error::UnexpectedCrc32);
-        }
-    } else {
-        let expected_crc = crc::crc16_xmodem(payload).to_be_bytes();
-        if crc_bytes != &expected_crc[..crc_len] {
-            return Err(Error::UnexpectedCrc16);
-        }
-    }
+    Checksum::compute(crc, encoding, payload, None).verify(crc_bytes)?;
 
     let frame = Frame::try_from(payload[0])?;
     let mut flags = [0u8; 4];
@@ -402,6 +374,7 @@ pub(crate) fn decode_header(encoding: Encoding, data: &[u8]) -> Result<Header, E
 /// `CANOVIO` (storage is written while receiving).
 pub(crate) fn write_zrinit<P>(
     port: &mut P,
+    crc: &mut impl Crc,
     buffer_len: u16,
     overlapped_io: bool,
 ) -> Result<Option<()>, Error>
@@ -418,7 +391,7 @@ where
         Frame::ZRINIT,
         [buffer_size[0], buffer_size[1], 0, zrinit.bits()],
     )
-    .write(port)
+    .write(port, crc)
 }
 
 /// Writes a subpacket.
@@ -429,6 +402,7 @@ where
 /// `Error::UnsupportedFeature` if `ZHEX` encoding is requested.
 pub(crate) fn write_subpacket<P>(
     port: &mut P,
+    crc: &mut impl Crc,
     encoding: Encoding,
     kind: SubpacketType,
     data: &[u8],
@@ -446,23 +420,11 @@ where
     if port.write_byte(kind)?.is_none() {
         return Ok(None);
     }
-    match encoding {
-        Encoding::ZBIN32 => {
-            let mut crc = crc::Crc32::new();
-            crc.update(data);
-            crc.update_byte(kind);
-            let buf = crc.finalize().to_le_bytes();
-            write_slice_escaped(port, &buf)
-        }
-        Encoding::ZBIN => {
-            let mut crc = crc::Crc16::new();
-            crc.update(data);
-            crc.update_byte(kind);
-            let buf = crc.finalize().to_be_bytes();
-            write_slice_escaped(port, &buf)
-        }
-        Encoding::ZHEX => Err(Error::UnsupportedFeature),
+    if encoding == Encoding::ZHEX {
+        return Err(Error::UnsupportedFeature);
     }
+    let checksum = Checksum::compute(crc, encoding, data, Some(kind));
+    write_slice_escaped(port, checksum.as_bytes())
 }
 
 #[cfg(test)]
@@ -482,7 +444,7 @@ mod tests {
             0xae,
             0x4a,
         ];
-        let header = decode_header(Encoding::ZBIN32, &data).unwrap();
+        let header = decode_header(Encoding::ZBIN32, &data, &mut crate::SoftwareCrc).unwrap();
 
         assert_eq!(header.encoding(), Encoding::ZBIN32);
         assert_eq!(header.frame(), Frame::ZRINIT);
@@ -494,7 +456,7 @@ mod tests {
         let data = [Frame::ZRINIT as u8, 0x0a, 0x0b, 0x0c, 0x0d, 0, 0, 0, 0];
 
         assert!(matches!(
-            decode_header(Encoding::ZBIN32, &data),
+            decode_header(Encoding::ZBIN32, &data, &mut crate::SoftwareCrc),
             Err(Error::UnexpectedCrc32)
         ));
     }

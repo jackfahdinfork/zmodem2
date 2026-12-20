@@ -7,6 +7,13 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(has_lrzsz)");
+    println!("cargo::rerun-if-changed=build.rs");
+    if env::var_os("CARGO_CFG_UNIX").is_none() {
+        return;
+    }
+    for key in ["PATH", "ZMODEM_RZ_BIN", "ZMODEM_SZ_BIN"] {
+        println!("cargo::rerun-if-env-changed={key}");
+    }
 
     let rz = find_prog("ZMODEM_RZ_BIN", &["rz", "lrzsz-rz"]);
     let sz = find_prog("ZMODEM_SZ_BIN", &["sz", "lrzsz-sz"]);

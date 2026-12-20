@@ -1,11 +1,17 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Jarkko Sakkinen
+
 steps:
-  - name: test
+  - name: workspace
     when:
-      event: [push, pull_request]
-    image: rust
-    environment: [CARGO_TERM_COLOR=always]
+      event: [push, pull_request, tag]
+    image: rust:1.95.0-bookworm
+    environment:
+      CARGO_TERM_COLOR: always
+      CI_WINDOWS: "1"
     commands:
       - apt-get update
-      - apt-get install -y lrzsz
-      - rustup default stable
-      - cargo test --verbose
+      - apt-get install -y --no-install-recommends lrzsz socat shellcheck mandoc
+      - rustup component add clippy rustfmt
+      - rustup target add x86_64-pc-windows-gnu aarch64-pc-windows-gnullvm
+      - make ci

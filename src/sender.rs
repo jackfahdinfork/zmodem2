@@ -7,15 +7,14 @@
 use crate::ABORT_SEQUENCE;
 use crate::api::{Action, Event, FileInfo, Position};
 use crate::buffer::Buffer;
+use crate::crc::{Crc, SoftwareCrc};
 use crate::error::Error;
-use crate::file::write_zfile;
+use crate::file::{Metadata, encode_metadata, write_zfile};
 use crate::header::{
     Encoding, Frame, Header, ZDATA_HEADER, ZEOF_HEADER, ZFIN_HEADER, ZNAK_HEADER, ZRQINIT_HEADER,
     Zrinit,
 };
-use crate::io::Write;
 use crate::session::{FileRequest, SenderEvent, SenderPhase};
-use crate::string::String;
 use crate::wire::{
     BufferWriter, HeaderReader, SUBPACKET_MAX_SIZE, SUBPACKET_PER_ACK, SliceReader, SubpacketType,
     WIRE_BUF_SIZE, write_subpacket,
@@ -23,20 +22,13 @@ use crate::wire::{
 use core::cmp::min;
 
 /// ZMODEM sender state machine.
-#[allow(clippy::struct_excessive_bools)]
-pub struct Sender {
+pub struct Sender<C = SoftwareCrc> {
+    crc: C,
     state: SenderPhase,
-    file_name: String,
+    metadata: Metadata,
     file_size: u32,
-    file_modified: Option<u32>,
-    file_mode: Option<u32>,
-    has_file: bool,
-    pending_request: Option<FileRequest>,
-    frame_remaining: usize,
-    frame_needs_header: bool,
     max_subpacket_size: usize,
     max_subpackets_per_ack: usize,
-    buf: Buffer<SUBPACKET_MAX_SIZE>,
     outgoing: Buffer<WIRE_BUF_SIZE>,
     outgoing_offset: usize,
     header_reader: HeaderReader,
@@ -44,9 +36,6 @@ pub struct Sender {
     pending_finish: bool,
     streaming_window: usize,
     streaming_window_enabled: bool,
-    /// `abort()` queued the cancel sequence: it goes out before the
-    /// `Aborted` event.
-    pending_abort: bool,
 }
 
 impl Sender {
@@ -56,19 +45,24 @@ impl Sender {
     ///
     /// * [`OutOfMemory`](crate::Error::OutOfMemory) when the outgoing buffer cannot hold the handshake
     pub fn new() -> Result<Self, Error> {
+        Self::with_crc(SoftwareCrc)
+    }
+}
+
+impl<C: Crc> Sender<C> {
+    /// Create a sender using `crc` for all headers and subpackets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::OutOfMemory`] if the handshake does not fit.
+    pub fn with_crc(crc: C) -> Result<Self, Error> {
         let mut sender = Self {
+            crc,
             state: SenderPhase::WaitReceiverInit,
-            file_name: String::new(),
+            metadata: Metadata::new(),
             file_size: 0,
-            file_modified: None,
-            file_mode: None,
-            has_file: false,
-            pending_request: None,
-            frame_remaining: 0,
-            frame_needs_header: false,
             max_subpacket_size: SUBPACKET_MAX_SIZE,
             max_subpackets_per_ack: SUBPACKET_PER_ACK,
-            buf: Buffer::<SUBPACKET_MAX_SIZE>::new(),
             outgoing: Buffer::<WIRE_BUF_SIZE>::new(),
             outgoing_offset: 0,
             header_reader: HeaderReader::new(),
@@ -76,73 +70,46 @@ impl Sender {
             pending_finish: false,
             streaming_window: SUBPACKET_PER_ACK,
             streaming_window_enabled: false,
-            pending_abort: false,
         };
         sender.queue_zrqinit()?;
         Ok(sender)
     }
 
-    /// Sets the number of subpackets sent per acknowledgement wait when
-    /// the receiver has advertised nonstop I/O (a zero buffer length)
-    /// together with `CANOVIO`.
-    ///
-    /// Defaults to a conservative window of 10. On reliable transports
-    /// (TCP, SSH, a pipe) each wait costs a full round trip, so raising
-    /// the window, or passing `usize::MAX` for fully nonstop streaming,
-    /// removes the dominant latency cost of large transfers. Values
-    /// below 1 are clamped to 1. Has no effect when the receiver
-    /// advertised a bounded buffer, whose pacing is honored as before.
+    /// Set the number of subpackets per acknowledgement for a receiver
+    /// advertising `CANOVIO` and a zero buffer length. The default is ten.
+    /// A window of one waits after each subpacket. `usize::MAX` streams
+    /// through the end of the file. Bounded receivers set their own limit.
     pub fn set_streaming_window(&mut self, subpackets: usize) {
         self.streaming_window = subpackets.max(1);
-        // ZRINIT may already have been negotiated, in which case
-        // max_subpackets_per_ack was fixed from the previous window.
-        // Recompute it now so a window set after the handshake still
-        // takes effect; it only applies when the receiver advertised
-        // nonstop I/O (see update_receiver_caps).
         if self.streaming_window_enabled {
             self.max_subpackets_per_ack = self.streaming_window;
         }
     }
 
-    /// Starts sending a file with the provided metadata.
-    ///
-    /// The file size must be known; [`FileInfo`] with no size is rejected with
-    /// [`UnsupportedFeature`](crate::Error::UnsupportedFeature).
+    /// Offer a file before the handshake or after [`Event::FileCompleted`].
+    /// The sender copies the metadata and requests file data by offset.
     ///
     /// # Errors
     ///
     /// * [`UnsupportedFeature`](crate::Error::UnsupportedFeature) when the size is unknown
+    /// * [`Error::MalformedFileName`] for an empty name, an embedded NUL or a name over 256 bytes
     /// * [`Backpressure`](crate::Error::Backpressure) when outgoing bytes are still pending
     /// * [`InvalidState`](crate::Error::InvalidState) when a transfer is already in progress
     pub fn start_file(&mut self, info: FileInfo) -> Result<(), Error> {
-        let Some(size) = info.size else {
-            return Err(Error::UnsupportedFeature);
-        };
-        let file_name = info.name;
-        let file_size = size.get();
-        if !matches!(
-            self.state,
-            SenderPhase::WaitReceiverInit | SenderPhase::ReadyForFile
-        ) {
+        if self.pending_finish
+            || !self.metadata.is_empty()
+            || !matches!(
+                self.state,
+                SenderPhase::WaitReceiverInit | SenderPhase::ReadyForFile
+            )
+        {
             return Err(Error::InvalidState);
         }
-
-        self.file_name.clear();
-        self.file_name
-            .extend_from_slice(file_name)
-            .map_err(|_| Error::OutOfMemory)?;
-        self.file_size = file_size;
-        self.file_modified = info.modified;
-        self.file_mode = info.mode;
-        self.has_file = true;
-        self.pending_request = None;
-        self.frame_remaining = 0;
-        self.frame_needs_header = false;
-
+        if self.state == SenderPhase::ReadyForFile && self.outgoing() {
+            return Err(Error::Backpressure);
+        }
+        self.file_size = encode_metadata(&mut self.metadata, info)?;
         if self.state == SenderPhase::ReadyForFile {
-            if self.outgoing() {
-                return Err(Error::Backpressure);
-            }
             self.queue_zfile()?;
             self.state = SenderPhase::WaitFilePos;
         }
@@ -155,14 +122,11 @@ impl Sender {
     ///
     /// * [`Backpressure`](crate::Error::Backpressure) when outgoing bytes are still pending
     pub fn finish(&mut self) -> Result<(), Error> {
-        self.pending_finish = true;
         if self.state == SenderPhase::ReadyForFile {
-            if self.outgoing() {
-                return Err(Error::Backpressure);
-            }
             self.queue_zfin()?;
             self.state = SenderPhase::WaitFinish;
         }
+        self.pending_finish = true;
         Ok(())
     }
 
@@ -174,21 +138,10 @@ impl Sender {
     /// * [`UnexpectedEof`](crate::Error::UnexpectedEof) when the chunk is empty or too large
     /// * [`Backpressure`](crate::Error::Backpressure) when outgoing bytes are still pending
     pub fn submit_file(&mut self, data: &[u8]) -> Result<(), Error> {
-        if self.state != SenderPhase::NeedFileData {
-            return Err(Error::InvalidState);
-        }
-        let Some(request) = self.pending_request else {
+        let SenderPhase::NeedFileData(request) = self.state else {
             return Err(Error::InvalidState);
         };
-
-        if data.is_empty() {
-            return Err(Error::UnexpectedEof);
-        }
-        if data.len() > request.len {
-            return Err(Error::UnexpectedEof);
-        }
-        let remaining = self.file_size.saturating_sub(request.offset) as usize;
-        if data.len() > remaining {
+        if data.is_empty() || data.len() > request.len {
             return Err(Error::UnexpectedEof);
         }
         if self.outgoing() {
@@ -200,58 +153,54 @@ impl Sender {
             .checked_add(u32::try_from(data.len()).map_err(|_| Error::OutOfMemory)?)
             .ok_or(Error::OutOfMemory)?;
         let remaining_after = self.file_size.saturating_sub(next_offset);
-        let max_len = min(self.max_subpacket_size, remaining_after as usize);
+        let max_len = self.request_len(remaining_after);
         let is_last_in_frame =
-            self.frame_remaining <= 1 || data.len() < request.len || remaining_after == 0;
+            request.packets_left <= 1 || data.len() < request.len || remaining_after == 0;
         let kind = if is_last_in_frame {
             SubpacketType::ZCRCW
         } else {
             SubpacketType::ZCRCG
         };
 
-        self.queue_zdata(offset, data, kind, self.frame_needs_header)?;
-        self.frame_needs_header = false;
-
-        if self.frame_remaining > 0 {
-            self.frame_remaining -= 1;
-        }
-
+        self.queue_zdata(offset, data, kind, request.needs_header)?;
         if is_last_in_frame {
-            self.pending_request = None;
             self.state = SenderPhase::WaitFileAck;
-            self.frame_remaining = 0;
         } else {
-            self.pending_request = Some(FileRequest {
+            self.state = SenderPhase::NeedFileData(FileRequest {
                 offset: next_offset,
                 len: max_len,
+                packets_left: request.packets_left - 1,
+                needs_header: false,
             });
         }
         Ok(())
     }
 
-    /// Submits incoming wire data into the state machine.
-    ///
-    /// Returns the number of bytes consumed.
+    /// Consume a prefix of `input`. Retain the suffix and call [`Self::poll`]
+    /// before submitting it. Pending output, events or file requests can
+    /// reduce the consumed count to zero.
     ///
     /// # Errors
     ///
-    /// * [`UnexpectedCrc16`](crate::Error::UnexpectedCrc16) or
-    ///   [`UnexpectedCrc32`](crate::Error::UnexpectedCrc32) when corrupted data has been detected
+    /// Returns a framing or CRC error for a malformed header, or
+    /// [`Error::MalformedFileSize`] for an offset beyond the offered size.
     pub fn submit_wire(&mut self, input: &[u8]) -> Result<usize, Error> {
         let mut reader = SliceReader::new(input);
 
         loop {
-            if self.outgoing() || self.state == SenderPhase::Done || self.pending_request.is_some()
+            if self.outgoing()
+                || self.pending_event.is_some()
+                || matches!(self.state, SenderPhase::Done | SenderPhase::NeedFileData(_))
             {
                 break;
             }
 
             let before = reader.consumed();
-            let header = match self.header_reader.read(&mut reader) {
+            let header = match self.header_reader.read(&mut reader, &mut self.crc) {
                 Ok(Some(header)) => header,
                 Ok(None) => break,
                 Err(e) => {
-                    let _ = self.queue_nak();
+                    self.queue_nak()?;
                     return Err(e);
                 }
             };
@@ -290,7 +239,7 @@ impl Sender {
     ///
     /// # Errors
     ///
-    /// * [`Backpressure`](crate::Error::Backpressure) when outgoing bytes are still pending
+    /// Returns [`Error::OutOfMemory`] if the handshake exceeds the wire buffer.
     pub fn timeout(&mut self) -> Result<(), Error> {
         if self.state == SenderPhase::WaitReceiverInit && !self.outgoing() {
             self.queue_zrqinit()?;
@@ -306,26 +255,18 @@ impl Sender {
     /// [`Action::WriteWire`] before [`Event::Aborted`].
     pub fn abort(&mut self) {
         self.state = SenderPhase::Done;
-        self.pending_request = None;
-        self.outgoing.clear();
+        self.outgoing.replace(&ABORT_SEQUENCE);
         self.outgoing_offset = 0;
-        // the buffer is far larger than the sequence
-        let _ = self.outgoing.extend_from_slice(&ABORT_SEQUENCE);
-        self.pending_abort = true;
         self.pending_event = Some(SenderEvent::Aborted);
     }
 
     /// Returns the next action the caller must perform.
     ///
-    /// Pending events take priority, followed by outgoing wire bytes, then a
-    /// file read request, and finally [`Action::Idle`] when there is no
-    /// immediate work.
+    /// Write the final `OO` or cancellation sequence before reporting the
+    /// terminal event. File events precede the next frame.
     pub fn poll(&mut self) -> Action<'_> {
-        if self.pending_abort {
-            if self.outgoing() {
-                return Action::WriteWire(self.drain_outgoing());
-            }
-            self.pending_abort = false;
+        if self.state == SenderPhase::Done && self.outgoing() {
+            return Action::WriteWire(self.drain_outgoing());
         }
         if let Some(event) = self.pending_event.take() {
             return Action::Event(match event {
@@ -339,7 +280,7 @@ impl Sender {
             return Action::WriteWire(self.drain_outgoing());
         }
 
-        if let Some(request) = self.pending_request {
+        if let SenderPhase::NeedFileData(request) = self.state {
             return Action::ReadFile {
                 offset: Position::new(request.offset),
                 max_len: request.len,
@@ -353,16 +294,16 @@ impl Sender {
         self.outgoing_offset < self.outgoing.len()
     }
 
-    fn queue_writer(&mut self) -> Result<BufferWriter<'_, WIRE_BUF_SIZE>, Error> {
+    fn queue_writer(&mut self) -> Result<(BufferWriter<'_, WIRE_BUF_SIZE>, &mut C), Error> {
         if self.outgoing() {
             return Err(Error::Backpressure);
         }
-        Ok(BufferWriter::new(&mut self.outgoing))
+        Ok((BufferWriter::new(&mut self.outgoing), &mut self.crc))
     }
 
     fn queue_header(&mut self, header: Header) -> Result<(), Error> {
-        let mut writer = self.queue_writer()?;
-        if header.write(&mut writer)?.is_none() {
+        let (mut writer, crc) = self.queue_writer()?;
+        if header.write(&mut writer, crc)?.is_none() {
             return Err(Error::OutOfMemory);
         }
         Ok(())
@@ -373,24 +314,8 @@ impl Sender {
     }
 
     fn queue_zfile(&mut self) -> Result<(), Error> {
-        let file_size = self.file_size;
-        let file_modified = self.file_modified;
-        let file_mode = self.file_mode;
-        let file_name = &self.file_name;
         let mut writer = BufferWriter::new(&mut self.outgoing);
-        if write_zfile(
-            &mut writer,
-            &mut self.buf,
-            file_name,
-            file_size,
-            file_modified,
-            file_mode,
-        )?
-        .is_none()
-        {
-            return Err(Error::OutOfMemory);
-        }
-        Ok(())
+        write_zfile(&mut writer, &mut self.crc, &self.metadata)?.ok_or(Error::OutOfMemory)
     }
 
     fn queue_zdata(
@@ -400,16 +325,16 @@ impl Sender {
         kind: SubpacketType,
         include_header: bool,
     ) -> Result<(), Error> {
-        let mut writer = self.queue_writer()?;
+        let (mut writer, crc) = self.queue_writer()?;
         if include_header
             && ZDATA_HEADER
                 .with_count(offset)
-                .write(&mut writer)?
+                .write(&mut writer, crc)?
                 .is_none()
         {
             return Err(Error::OutOfMemory);
         }
-        if write_subpacket(&mut writer, Encoding::ZBIN32, kind, data)?.is_none() {
+        if write_subpacket(&mut writer, crc, Encoding::ZBIN32, kind, data)?.is_none() {
             return Err(Error::OutOfMemory);
         }
         Ok(())
@@ -427,30 +352,28 @@ impl Sender {
         self.queue_header(ZNAK_HEADER)
     }
 
-    fn queue_oo(&mut self) -> Result<(), Error> {
-        let mut writer = self.queue_writer()?;
-        if writer.write_byte(b'O')?.is_none() {
-            return Err(Error::OutOfMemory);
-        }
-        if writer.write_byte(b'O')?.is_none() {
-            return Err(Error::OutOfMemory);
-        }
-        Ok(())
-    }
-
     fn handle_header(&mut self, header: Header) -> Result<(), Error> {
         match header.frame() {
             Frame::ZRINIT => self.on_zrinit(header),
             Frame::ZRPOS | Frame::ZACK => self.on_zrpos(header.count()),
-            Frame::ZSKIP => {
-                self.on_zskip();
-                Ok(())
+            Frame::ZSKIP
+                if matches!(
+                    self.state,
+                    SenderPhase::WaitFilePos | SenderPhase::WaitFileAck | SenderPhase::WaitFileDone
+                ) =>
+            {
+                self.complete_file()
             }
             Frame::ZABORT | Frame::ZCAN => {
                 self.on_abort();
                 Ok(())
             }
-            Frame::ZFIN => self.on_zfin(),
+            Frame::ZFIN if self.state == SenderPhase::WaitFinish => {
+                self.outgoing.replace(b"OO");
+                self.state = SenderPhase::Done;
+                self.pending_event = Some(SenderEvent::SessionComplete);
+                Ok(())
+            }
             _ => {
                 if self.state == SenderPhase::WaitReceiverInit {
                     self.queue_zrqinit()?;
@@ -464,32 +387,17 @@ impl Sender {
         self.update_receiver_caps(header);
         match self.state {
             SenderPhase::WaitReceiverInit => {
-                if self.has_file {
-                    self.queue_zfile()?;
-                    self.state = SenderPhase::WaitFilePos;
-                } else {
+                if self.metadata.is_empty() {
                     self.state = SenderPhase::ReadyForFile;
                     if self.pending_finish {
-                        self.queue_zfin()?;
-                        self.state = SenderPhase::WaitFinish;
+                        self.finish()?;
                     }
-                }
-            }
-            SenderPhase::WaitFileDone => {
-                self.pending_event = Some(SenderEvent::FileComplete);
-                self.has_file = false;
-                if self.pending_finish {
-                    self.queue_zfin()?;
-                    self.state = SenderPhase::WaitFinish;
                 } else {
-                    self.state = SenderPhase::ReadyForFile;
+                    self.queue_zfile()?;
+                    self.state = SenderPhase::WaitFilePos;
                 }
             }
-            SenderPhase::WaitFinish => {
-                self.queue_oo()?;
-                self.state = SenderPhase::Done;
-                self.pending_event = Some(SenderEvent::SessionComplete);
-            }
+            SenderPhase::WaitFileDone => self.complete_file()?,
             _ => {}
         }
         Ok(())
@@ -526,19 +434,21 @@ impl Sender {
             SenderPhase::WaitReceiverInit => {
                 self.queue_zrqinit()?;
             }
-            SenderPhase::WaitFilePos | SenderPhase::WaitFileAck | SenderPhase::NeedFileData => {
-                if offset >= self.file_size {
+            SenderPhase::WaitFilePos | SenderPhase::WaitFileAck => {
+                let remaining = self
+                    .file_size
+                    .checked_sub(offset)
+                    .ok_or(Error::MalformedFileSize)?;
+                if remaining == 0 {
                     self.queue_zeof(offset)?;
                     self.state = SenderPhase::WaitFileDone;
-                    self.pending_request = None;
                 } else {
-                    let remaining = (self.file_size - offset) as usize;
-                    let max_subpackets = remaining.div_ceil(self.max_subpacket_size);
-                    self.frame_remaining = min(self.max_subpackets_per_ack, max_subpackets);
-                    self.frame_needs_header = true;
-                    let len = min(self.max_subpacket_size, remaining);
-                    self.pending_request = Some(FileRequest { offset, len });
-                    self.state = SenderPhase::NeedFileData;
+                    self.state = SenderPhase::NeedFileData(FileRequest {
+                        offset,
+                        len: self.request_len(remaining),
+                        packets_left: self.max_subpackets_per_ack,
+                        needs_header: true,
+                    });
                 }
             }
             _ => {}
@@ -546,34 +456,23 @@ impl Sender {
         Ok(())
     }
 
-    fn on_zskip(&mut self) {
-        if matches!(
-            self.state,
-            SenderPhase::WaitFilePos
-                | SenderPhase::NeedFileData
-                | SenderPhase::WaitFileAck
-                | SenderPhase::WaitFileDone
-        ) {
-            self.has_file = false;
-            self.pending_request = None;
-            self.frame_remaining = 0;
-            self.pending_event = Some(SenderEvent::FileComplete);
-            self.state = SenderPhase::ReadyForFile;
+    fn request_len(&self, remaining: u32) -> usize {
+        let remaining = usize::try_from(remaining).unwrap_or(usize::MAX);
+        min(self.max_subpacket_size, remaining)
+    }
+
+    fn complete_file(&mut self) -> Result<(), Error> {
+        self.metadata.clear();
+        self.pending_event = Some(SenderEvent::FileComplete);
+        self.state = SenderPhase::ReadyForFile;
+        if self.pending_finish {
+            self.finish()?;
         }
+        Ok(())
     }
 
     fn on_abort(&mut self) {
         self.state = SenderPhase::Done;
-        self.pending_request = None;
         self.pending_event = Some(SenderEvent::Aborted);
-    }
-
-    fn on_zfin(&mut self) -> Result<(), Error> {
-        if self.state == SenderPhase::WaitFinish {
-            self.queue_oo()?;
-            self.state = SenderPhase::Done;
-            self.pending_event = Some(SenderEvent::SessionComplete);
-        }
-        Ok(())
     }
 }

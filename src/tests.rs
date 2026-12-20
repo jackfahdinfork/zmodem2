@@ -5,17 +5,21 @@
 //! Protocol-level unit tests exercising crate-internal framing and the
 //! public poll/submit API.
 
+extern crate alloc;
+
+use alloc::{vec, vec::Vec};
+
 use crate::buffer::Buffer;
 use crate::header::{Encoding, Frame, Header, Zrinit};
 use crate::receiver::MAX_ZRPOS_RETRIES;
 use crate::wire::{BufferWriter, HeaderReader, SliceReader, SubpacketType};
-use crate::{Action, Error, Event, FileInfo, Position, Receiver, Sender, ZDLE, ZPAD};
+use crate::{Action, Error, Event, FileInfo, Position, Receiver, Sender, SoftwareCrc, ZDLE, ZPAD};
 use rstest::rstest;
 
 fn write_header(header: Header) -> Vec<u8> {
     let mut buf = Buffer::<64>::new();
     let mut writer = BufferWriter::new(&mut buf);
-    assert_eq!(header.write(&mut writer), Ok(Some(())));
+    assert_eq!(header.write(&mut writer, &mut SoftwareCrc), Ok(Some(())));
     buf.to_vec()
 }
 
@@ -28,7 +32,10 @@ fn read_header(bytes: &[u8]) -> Header {
     framed.extend_from_slice(bytes);
     let mut reader = SliceReader::new(&framed);
     let mut header_reader = HeaderReader::new();
-    header_reader.read(&mut reader).unwrap().unwrap()
+    header_reader
+        .read(&mut reader, &mut SoftwareCrc)
+        .expect("invalid test header")
+        .expect("incomplete test header")
 }
 
 /// Drains pending outgoing wire bytes while no event is queued.
@@ -326,7 +333,10 @@ fn feed_receiver_zfile(receiver: &mut Receiver) {
 fn parse_first_header(bytes: &[u8]) -> Header {
     let mut reader = SliceReader::new(bytes);
     let mut header_reader = HeaderReader::new();
-    header_reader.read(&mut reader).unwrap().unwrap()
+    header_reader
+        .read(&mut reader, &mut SoftwareCrc)
+        .expect("invalid outgoing header")
+        .expect("no complete header in outgoing bytes")
 }
 
 #[test]

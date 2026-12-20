@@ -44,14 +44,9 @@ pub struct FileInfo<'a> {
     pub name: &'a [u8],
     /// File size when known.
     pub size: Option<Position>,
-    /// When the file was last changed, in seconds since the Unix epoch
-    /// (UTC), when known. `rz` gives a file without it the time it is
-    /// received.
+    /// Modification time in seconds since the Unix epoch. Zero means unknown.
     pub modified: Option<u32>,
-    /// The file's Unix mode when known, e.g. `0o100_644` for a regular
-    /// file readable by all and writable by its owner. `rz` takes the
-    /// 0x8000 bit for "a regular file of a Unix-like system", whose
-    /// contents it passes through unchanged.
+    /// Unix file type and permissions, e.g. `0o100_644` for a regular file.
     pub mode: Option<u32>,
 }
 
@@ -112,9 +107,9 @@ pub enum Action<'a> {
 pub enum Event<'a> {
     /// A new incoming file started, with its advertised metadata.
     FileStarted(FileInfo<'a>),
-    /// The current file completed.
+    /// The receiver finished this file or declined the sender's offer.
     FileCompleted,
-    /// The session completed successfully.
+    /// The sender wrote the final `OO` or the receiver consumed it.
     SessionCompleted,
     /// The session was aborted.
     Aborted,

@@ -2,24 +2,81 @@
 // Copyright (c) 2017-2020 Alexey Arbuzov
 // Copyright (c) 2023-2026 Jarkko Sakkinen
 
-//! ZMODEM file transfer protocol library. [`Sender`] and [`Receiver`] are
-//! caller-driven state machines for sending and receiving files with the
-//! ZMODEM protocol. The crate is `no_std` compatible and heapless.
+//! Transfer files over a byte stream with ZMODEM. [`Sender`] and [`Receiver`]
+//! own fixed-size buffers. The caller supplies transport, storage and timers.
+//! Disable default features for `no_std` builds.
 //!
-//! The caller owns all I/O. The loop is the same for both roles:
-//! 1. Create a [`Sender`] or [`Receiver`].
-//! 2. Call `poll()` to get the next [`Action`]:
-//!    - [`Action::WriteWire`] — write the bytes to the transport, then call
-//!      `wire_written(n)`.
-//!    - [`Action::ReadFile`] (sender) — read the requested file bytes and
-//!      provide them with [`Sender::submit_file`].
-//!    - [`Action::WriteFile`] (receiver) — persist the bytes, then call
-//!      [`Receiver::file_written`].
-//!    - [`Action::Event`] — handle a protocol [`Event`].
-//!    - [`Action::Idle`] — feed incoming transport bytes with `submit_wire()`,
-//!      or call `timeout()` if none arrive.
-//! 3. The sender offers files with [`Sender::start_file`] and ends the session
-//!    with [`Sender::finish`].
+//! # Transfer one file
+//!
+//! This example connects two sessions in memory. Each peer retains the bytes
+//! its partner has yet to consume. A real transport can write a prefix and
+//! report its length with `wire_written`. Keep both streams open until
+//! [`Event::SessionCompleted`] confirms the final handshake.
+//!
+//! ```
+//! use zmodem2::{Action, Error, Event, FileInfo, Position, Receiver, Sender};
+//!
+//! # fn main() -> Result<(), Error> {
+//! let input = b"ZMODEM\x18\x00";
+//! let mut output = Vec::new();
+//! let mut tx = Sender::new()?;
+//! let mut rx = Receiver::new()?;
+//! let size = Position::new(input.len() as u32);
+//! tx.start_file(FileInfo::new(b"sample.bin", Some(size)))?;
+//! tx.finish()?;
+//! let (mut to_tx, mut to_rx) = (Vec::new(), Vec::new());
+//! let (mut tx_done, mut rx_done) = (false, false);
+//! loop {
+//!     let mut tx_progress = true;
+//!     match tx.poll() {
+//!         Action::WriteWire(bytes) => {
+//!             to_rx.extend_from_slice(bytes);
+//!             let n = bytes.len();
+//!             tx.wire_written(n);
+//!         }
+//!         Action::ReadFile { offset, max_len } => {
+//!             let start = offset.get() as usize;
+//!             tx.submit_file(&input[start..start + max_len])?;
+//!         }
+//!         Action::Event(Event::FileCompleted) => {}
+//!         Action::Event(Event::SessionCompleted) => tx_done = true,
+//!         Action::Idle => {
+//!             let n = tx.submit_wire(&to_tx)?;
+//!             to_tx.drain(..n);
+//!             tx_progress = n > 0;
+//!         }
+//!         action => panic!("sender: {action:?}"),
+//!     }
+//!     match rx.poll() {
+//!         Action::WriteWire(bytes) => {
+//!             to_tx.extend_from_slice(bytes);
+//!             let n = bytes.len();
+//!             rx.wire_written(n);
+//!         }
+//!         Action::WriteFile(bytes) => {
+//!             output.extend_from_slice(bytes);
+//!             let n = bytes.len();
+//!             rx.file_written(n)?;
+//!         }
+//!         Action::Event(Event::FileStarted(info)) => assert_eq!(info.size, Some(size)),
+//!         Action::Event(Event::FileCompleted) => assert_eq!(output, input),
+//!         Action::Event(Event::SessionCompleted) => rx_done = true,
+//!         Action::Idle => {
+//!             let n = rx.submit_wire(&to_rx)?;
+//!             to_rx.drain(..n);
+//!             if !tx_progress && n == 0 {
+//!                 break;
+//!             }
+//!         }
+//!         action => panic!("receiver: {action:?}"),
+//!     }
+//! }
+//! assert!(tx_done && rx_done);
+//! assert!(to_rx.is_empty());
+//! assert_eq!(output, input);
+//! # Ok(())
+//! # }
+//! ```
 
 #![deny(clippy::all)]
 #![deny(clippy::pedantic)]
@@ -36,16 +93,17 @@ mod io;
 mod receiver;
 mod sender;
 mod session;
-mod string;
 #[cfg(test)]
 mod tests;
-mod transmission;
 mod wire;
 mod zdle;
 
 pub use api::*;
+pub use crc::{Crc, SoftwareCrc};
 pub use error::*;
-pub use transmission::*;
+pub use receiver::Receiver;
+pub use sender::Sender;
+pub use wire::SUBPACKET_MAX_SIZE;
 
 pub(crate) const ZPAD: u8 = b'*';
 pub(crate) const ZDLE: u8 = 0x18;

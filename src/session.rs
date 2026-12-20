@@ -4,13 +4,15 @@
 
 //! Session-level events and internal phase names.
 
-use crate::wire::SubpacketType;
+use crate::wire::{RxCrc, SubpacketType};
 
 /// A request for file data from the sender.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FileRequest {
     pub offset: u32,
     pub len: usize,
+    pub packets_left: usize,
+    pub needs_header: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,7 +24,12 @@ pub(crate) enum SenderEvent {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ReceiverEvent {
-    FileStart,
+    FileStart {
+        name_len: usize,
+        size: Option<crate::Position>,
+        modified: Option<u32>,
+        mode: Option<u32>,
+    },
     FileComplete,
     SessionComplete,
     Aborted,
@@ -36,8 +43,9 @@ pub(crate) enum SubpacketPhase {
     /// header from its data subpacket.
     SkipTrailer,
     Reading,
+    Escaped,
     Writing(SubpacketType),
-    Crc(SubpacketType),
+    Crc(SubpacketType, RxCrc),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,7 +53,7 @@ pub(crate) enum SenderPhase {
     WaitReceiverInit,
     ReadyForFile,
     WaitFilePos,
-    NeedFileData,
+    NeedFileData(FileRequest),
     WaitFileAck,
     WaitFileDone,
     WaitFinish,
@@ -61,5 +69,6 @@ pub(crate) enum ReceiverPhase {
     FileAcceptPending,
     FileReadingSubpacket,
     FileWaitingSubpacket,
+    WaitOverAndOut { first_o: bool },
     SessionEnd,
 }

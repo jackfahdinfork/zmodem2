@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2023-2025 Jarkko Sakkinen
 
-//! A simple stack-allocated buffer with a fixed capacity for staging data coming
-//! from the serial link.
+//! Fixed-capacity storage for decoded payloads and outgoing frames.
 
 use core::fmt;
 use core::ops::{Deref, DerefMut};
@@ -11,7 +10,7 @@ use core::ops::{Deref, DerefMut};
 #[derive(Debug, PartialEq)]
 pub struct CapacityError;
 
-/// A buffer type for incoming and outgoing and other flyaway data.
+/// A byte buffer with `CAP` bytes of inline storage.
 pub struct Buffer<const CAP: usize> {
     bytes: [u8; CAP],
     len: usize,
@@ -57,6 +56,13 @@ impl<const CAP: usize> Buffer<CAP> {
         self.len = 0;
     }
 
+    /// Replace the contents with a frame whose length is known at compile time.
+    pub fn replace<const N: usize>(&mut self, frame: &[u8; N]) {
+        const { assert!(N <= CAP) };
+        self.bytes[..N].copy_from_slice(frame);
+        self.len = N;
+    }
+
     /// Appends a byte to the buffer.
     ///
     /// # Errors
@@ -78,7 +84,7 @@ impl<const CAP: usize> Buffer<CAP> {
     ///
     /// Returns `Err(CapacityError)`, if the capacity would be exceeded.
     pub fn extend_from_slice(&mut self, slice: &[u8]) -> Result<(), CapacityError> {
-        if self.len + slice.len() > CAP {
+        if slice.len() > CAP - self.len {
             return Err(CapacityError);
         }
         let end = self.len + slice.len();

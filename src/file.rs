@@ -4,87 +4,71 @@
 
 //! ZMODEM file metadata helpers.
 
+use crate::api::FileInfo;
 use crate::buffer::Buffer;
+use crate::crc::Crc;
 use crate::error::Error;
 use crate::header::{Encoding, Frame, Header};
 use crate::io::Write;
-use crate::wire::{SUBPACKET_MAX_SIZE, SubpacketType, write_subpacket};
+use crate::wire::{SubpacketType, write_subpacket};
 use core::fmt::Write as _;
 
-/// Parses a u32 from a slice of ASCII octal bytes; `None` when the field
-/// is empty or malformed, as these fields are advisory.
-pub(crate) fn parse_octal(bytes: &[u8]) -> Option<u32> {
-    if bytes.is_empty() {
+const NAME_CAP: usize = 256;
+// Allow two NULs, a decimal u32 size and two space-prefixed octal u32 fields.
+pub(crate) type Metadata = Buffer<{ NAME_CAP + 2 + 10 + 2 * 12 }>;
+
+fn parse_unsigned(bytes: &[u8], radix: u32) -> Option<u32> {
+    let digits = core::str::from_utf8(bytes).ok()?;
+    if digits.starts_with('+') {
         return None;
     }
-    let mut result: u32 = 0;
-    for &byte in bytes {
-        let digit = match byte {
-            b'0'..=b'7' => u32::from(byte - b'0'),
-            _ => return None,
-        };
-        result = result.checked_mul(8)?.checked_add(digit)?;
-    }
-    Some(result)
+    u32::from_str_radix(digits, radix).ok()
 }
 
-/// Parses a u32 from a slice of ASCII decimal bytes.
+pub(crate) fn parse_octal(bytes: &[u8]) -> Option<u32> {
+    parse_unsigned(bytes, 8)
+}
+
 pub(crate) fn parse_file_size(bytes: &[u8]) -> Result<u32, Error> {
     if bytes.is_empty() {
         return Ok(0);
     }
-
-    let mut result: u32 = 0;
-    for &byte in bytes {
-        let digit = match byte {
-            b'0'..=b'9' => u32::from(byte - b'0'),
-            _ => return Err(Error::MalformedFileSize),
-        };
-        result = result
-            .checked_mul(10)
-            .and_then(|r| r.checked_add(digit))
-            .ok_or(Error::MalformedFileSize)?;
-    }
-    Ok(result)
+    parse_unsigned(bytes, 10).ok_or(Error::MalformedFileSize)
 }
 
-/// Write ZRFILE
-pub(crate) fn write_zfile<P>(
-    port: &mut P,
-    buf: &mut Buffer<SUBPACKET_MAX_SIZE>,
-    name: &[u8],
-    size: u32,
-    modified: Option<u32>,
-    mode: Option<u32>,
-) -> Result<Option<()>, Error>
-where
-    P: Write + ?Sized,
-{
-    buf.clear();
-    buf.extend_from_slice(name)
-        .map_err(|_| Error::OutOfMemory)?;
-    buf.push(b'\0').map_err(|_| Error::OutOfMemory)?;
-
-    write!(buf, "{size}").map_err(|_| Error::OutOfMemory)?;
-    // The fields after the length are optional but cannot be skipped: a
-    // mode without a modification time needs a zero ("unknown") in its
-    // place. Both are octal, as YMODEM batch has them.
-    if modified.is_some() || mode.is_some() {
-        let modified = modified.unwrap_or(0);
-        write!(buf, " {modified:o}").map_err(|_| Error::OutOfMemory)?;
+/// Encode the offer once so the caller can release the filename immediately.
+pub(crate) fn encode_metadata(buf: &mut Metadata, info: FileInfo<'_>) -> Result<u32, Error> {
+    let size = info.size.ok_or(Error::UnsupportedFeature)?.get();
+    if info.name.is_empty() || info.name.len() > NAME_CAP || info.name.contains(&0) {
+        return Err(Error::MalformedFileName);
     }
-    if let Some(mode) = mode {
+    buf.clear();
+    buf.extend_from_slice(info.name)
+        .map_err(|_| Error::OutOfMemory)?;
+    write!(buf, "\0{size}").map_err(|_| Error::OutOfMemory)?;
+    if info.modified.is_some() || info.mode.is_some() {
+        // Mode is positional. Zero marks an unknown modification time.
+        write!(buf, " {:o}", info.modified.unwrap_or(0)).map_err(|_| Error::OutOfMemory)?;
+    }
+    if let Some(mode) = info.mode {
         write!(buf, " {mode:o}").map_err(|_| Error::OutOfMemory)?;
     }
-    buf.push(b'\0').map_err(|_| Error::OutOfMemory)?;
+    buf.push(0).map_err(|_| Error::OutOfMemory)?;
+    Ok(size)
+}
 
+pub(crate) fn write_zfile(
+    port: &mut impl Write,
+    crc: &mut impl Crc,
+    buf: &[u8],
+) -> Result<Option<()>, Error> {
     if Header::new(Encoding::ZBIN32, Frame::ZFILE, [0; 4])
-        .write(port)?
+        .write(port, crc)?
         .is_none()
     {
         return Ok(None);
     }
-    write_subpacket(port, Encoding::ZBIN32, SubpacketType::ZCRCW, buf)
+    write_subpacket(port, crc, Encoding::ZBIN32, SubpacketType::ZCRCW, buf)
 }
 
 #[cfg(test)]

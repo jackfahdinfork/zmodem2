@@ -5,7 +5,7 @@
 //! ZMODEM protocol header, encoding, and frame definitions.
 
 use crate::buffer::Buffer;
-use crate::crc::{crc16_xmodem, crc32_iso_hdlc};
+use crate::crc::{Checksum, Crc};
 use crate::error::Error;
 use crate::io::Write;
 use crate::zdle;
@@ -69,7 +69,7 @@ impl Header {
     /// # Errors
     ///
     /// * [`OutOfMemory`](crate::Error::OutOfMemory) when the sink is full
-    pub(crate) fn write<P>(self, port: &mut P) -> Result<Option<()>, Error>
+    pub(crate) fn write<P>(self, port: &mut P, crc: &mut impl Crc) -> Result<Option<()>, Error>
     where
         P: Write + ?Sized,
     {
@@ -82,9 +82,8 @@ impl Header {
         out.extend_from_slice(&self.flags)
             .map_err(|_| Error::OutOfMemory)?;
 
-        let mut crc = [0u8; 4];
-        let crc_len = make_crc(&out, &mut crc, self.encoding);
-        out.extend_from_slice(&crc[..crc_len])
+        let checksum = Checksum::compute(crc, self.encoding, &out, None);
+        out.extend_from_slice(checksum.as_bytes())
             .map_err(|_| Error::OutOfMemory)?;
 
         if self.encoding == Encoding::ZHEX {
@@ -276,18 +275,6 @@ where
         return Ok(None);
     }
     Ok(Some(()))
-}
-
-fn make_crc(data: &[u8], out: &mut [u8], encoding: Encoding) -> usize {
-    if encoding == Encoding::ZBIN32 {
-        let crc = crc32_iso_hdlc(data).to_le_bytes();
-        out[..4].copy_from_slice(&crc[..4]);
-        4
-    } else {
-        let crc = crc16_xmodem(data).to_be_bytes();
-        out[..2].copy_from_slice(&crc[..2]);
-        2
-    }
 }
 
 pub(crate) fn write_slice_escaped<P>(port: &mut P, buf: &[u8]) -> Result<Option<()>, Error>

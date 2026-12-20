@@ -6,7 +6,6 @@
 
 use nix::fcntl::{self, OFlag};
 use std::cmp::{max, min};
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Result, Seek, Write};
 use std::os::unix::io::{AsRawFd, RawFd};
@@ -237,9 +236,7 @@ fn test_batch_from_sz() {
 
     let (mut sz_process, mut port) = setup_sz(&test_files);
     let mut receiver = zmodem2::Receiver::new().unwrap();
-    let mut open_files: HashMap<Vec<u8>, MockBlockingFile> = HashMap::new();
-    let mut sink = std::io::sink();
-    let mut current_file_name_bytes: Vec<u8> = Vec::new();
+    let mut active: Option<MockBlockingFile> = None;
     let mut wire_buf = [0u8; 4096];
     let mut input_buf: Vec<u8> = Vec::new();
     let mut input_offset: usize = 0;
@@ -270,10 +267,7 @@ fn test_batch_from_sz() {
                 Err(e) => panic!("wire write failed: {e}"),
             },
             Action::WriteFile(bytes) => {
-                let file_writer: &mut dyn Write = open_files
-                    .get_mut(&current_file_name_bytes)
-                    .map(|f| f as &mut dyn Write)
-                    .unwrap_or(&mut sink);
+                let file_writer = active.as_mut().expect("data without a file offer");
 
                 match file_writer.write(bytes) {
                     Ok(0) => {}
@@ -289,21 +283,16 @@ fn test_batch_from_sz() {
                 progressed = true;
                 match event {
                     Event::FileStarted(info) => {
-                        if info.name != current_file_name_bytes.as_slice() {
-                            let filename_str = std::str::from_utf8(info.name).unwrap();
-                            let filename = Path::new(filename_str)
-                                .file_name()
-                                .unwrap()
-                                .to_str()
-                                .unwrap();
-                            let file_path = dest_dir.path().join(filename);
-                            let file = File::create(file_path).unwrap();
-                            open_files
-                                .insert(info.name.to_vec(), MockBlockingFile { file, counter: 0 });
-                            current_file_name_bytes = info.name.to_vec();
-                        }
+                        assert!(active.is_none(), "overlapping file offers");
+                        let name = std::str::from_utf8(info.name).expect("non-UTF-8 test filename");
+                        let filename = Path::new(name).file_name().expect("missing test filename");
+                        let file = File::create(dest_dir.path().join(filename))
+                            .expect("create received test file");
+                        active = Some(MockBlockingFile { file, counter: 0 });
                     }
-                    Event::FileCompleted => {}
+                    Event::FileCompleted => {
+                        active.take().expect("completion without a file offer");
+                    }
                     Event::SessionCompleted => session_done = true,
                     Event::Aborted => panic!("receiver aborted"),
                     _ => {}
@@ -363,13 +352,6 @@ fn test_batch_to_rz() {
 
     let (mut rz_process, mut port) = setup_rz(&dest_dir);
 
-    let mut open_files: HashMap<String, File> = HashMap::new();
-    for path in &test_files.paths {
-        let filename = path.file_name().unwrap().to_str().unwrap().to_string();
-        let file = File::open(path).unwrap();
-        open_files.insert(filename, file);
-    }
-
     let mut file_iter = test_files.paths.iter();
 
     let first_path = file_iter.next().expect("No test files found");
@@ -382,7 +364,7 @@ fn test_batch_to_rz() {
             Some(Position::new(first_size)),
         ))
         .unwrap();
-    let mut current_filename = first_filename.to_string();
+    let mut file = File::open(first_path).expect("open first test file");
     let mut wire_buf = [0u8; 4096];
     let mut input_buf: Vec<u8> = Vec::new();
     let mut input_offset: usize = 0;
@@ -414,9 +396,6 @@ fn test_batch_to_rz() {
                 Err(e) => panic!("wire write failed: {e}"),
             },
             Action::ReadFile { offset, max_len } => {
-                let file = open_files
-                    .get_mut(&current_filename)
-                    .expect("File not found in map");
                 file.seek(std::io::SeekFrom::Start(u64::from(offset.get())))
                     .unwrap();
                 let n = file.read(&mut file_buf[..max_len]).unwrap();
@@ -436,7 +415,7 @@ fn test_batch_to_rz() {
                                     Some(Position::new(next_size)),
                                 ))
                                 .unwrap();
-                            current_filename = next_filename.to_string();
+                            file = File::open(next_path).expect("open next test file");
                         } else {
                             sender.finish().unwrap();
                         }

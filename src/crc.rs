@@ -1,89 +1,105 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2023-2025 Jarkko Sakkinen <jarkko.sakkinen@iki.fi>
 
-/// Computes the CRC-16-XMODEM checksum.
-#[must_use]
-pub const fn crc16_xmodem(data: &[u8]) -> u16 {
-    let mut crc: u16 = 0x0000;
-    let mut i = 0;
-    while i < data.len() {
-        crc = crc16_update(crc, data[i]);
-        i += 1;
+use crate::error::Error;
+use crate::header::Encoding;
+
+/// Per-session checksum provider for [`crate::Sender`] and [`crate::Receiver`].
+///
+/// Override either method to use a CRC peripheral. Each call starts a fresh
+/// checksum over the unescaped `data`, followed by the single `end` byte if
+/// present. Headers have no end byte. Return the final numeric checksum; the
+/// protocol handles byte order and escaping. Both methods default to software.
+///
+/// Pass a provider by value or lend it with `&mut` to reuse it after the
+/// session ends.
+///
+/// ```
+/// use zmodem2::{Crc, Sender, SoftwareCrc};
+///
+/// struct CountHeaders(usize);
+/// impl Crc for CountHeaders {
+///     fn crc16(&mut self, data: &[u8], end: Option<u8>) -> u16 {
+///         if end.is_none() {
+///             self.0 += 1;
+///         }
+///         SoftwareCrc.crc16(data, end)
+///     }
+/// }
+///
+/// # fn main() -> Result<(), zmodem2::Error> {
+/// let mut provider = CountHeaders(0);
+/// let _sender = Sender::with_crc(&mut provider)?;
+/// assert_eq!(provider.0, 1); // ZRQINIT
+/// assert_eq!(provider.crc32(b"12345678", Some(b'9')), 0xcbf4_3926);
+/// # Ok(())
+/// # }
+/// ```
+pub trait Crc {
+    /// CRC-16/XMODEM: polynomial 0x1021, initial value 0, no reflection or
+    /// final XOR. The checksum of `b"123456789"` is 0x31C3.
+    fn crc16(&mut self, data: &[u8], end: Option<u8>) -> u16 {
+        data.iter().copied().chain(end).fold(0, crc16_update)
     }
-    crc
+
+    /// CRC-32/ISO-HDLC: reflected polynomial 0xEDB88320, initial value and
+    /// final XOR 0xFFFFFFFF. The checksum of `b"123456789"` is 0xCBF43926.
+    fn crc32(&mut self, data: &[u8], end: Option<u8>) -> u32 {
+        !data.iter().copied().chain(end).fold(u32::MAX, crc32_update)
+    }
 }
 
-/// Computes the CRC-32-ISO-HDLC checksum.
-#[must_use]
-pub const fn crc32_iso_hdlc(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    let mut i = 0;
-    while i < data.len() {
-        crc = crc32_update(crc, data[i]);
-        i += 1;
-    }
-    !crc
-}
-
-/// A stateful, iterative CRC-16-XMODEM calculator.
-pub struct Crc16 {
-    crc: u16,
-}
-
-impl Crc16 {
-    /// Creates a new CRC-16 calculator.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { crc: 0x0000 }
+impl<C: Crc + ?Sized> Crc for &mut C {
+    fn crc16(&mut self, data: &[u8], end: Option<u8>) -> u16 {
+        C::crc16(self, data, end)
     }
 
-    /// Updates the CRC state with a slice of bytes.
-    pub fn update(&mut self, data: &[u8]) {
-        for &byte in data {
-            self.update_byte(byte);
+    fn crc32(&mut self, data: &[u8], end: Option<u8>) -> u32 {
+        C::crc32(self, data, end)
+    }
+}
+
+/// Built-in, heapless checksum provider used by the default constructors.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SoftwareCrc;
+
+impl Crc for SoftwareCrc {}
+
+/// A finalized checksum in wire byte order, before escaping.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Checksum {
+    Crc16([u8; 2]),
+    Crc32([u8; 4]),
+}
+
+impl Checksum {
+    pub(crate) fn compute(
+        crc: &mut impl Crc,
+        encoding: Encoding,
+        data: &[u8],
+        end: Option<u8>,
+    ) -> Self {
+        match encoding {
+            Encoding::ZBIN32 => Self::Crc32(crc.crc32(data, end).to_le_bytes()),
+            Encoding::ZBIN | Encoding::ZHEX => Self::Crc16(crc.crc16(data, end).to_be_bytes()),
         }
     }
 
-    /// Updates the CRC state with a single byte.
-    pub fn update_byte(&mut self, byte: u8) {
-        self.crc = crc16_update(self.crc, byte);
-    }
-
-    /// Finalizes the CRC calculation and returns the checksum.
-    #[must_use]
-    pub const fn finalize(&self) -> u16 {
-        self.crc
-    }
-}
-
-/// A stateful, iterative CRC-32-ISO-HDLC calculator.
-pub struct Crc32 {
-    crc: u32,
-}
-
-impl Crc32 {
-    /// Creates a new CRC-32 calculator.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { crc: 0xFFFF_FFFF }
-    }
-
-    /// Updates the CRC state with a slice of bytes.
-    pub fn update(&mut self, data: &[u8]) {
-        for &byte in data {
-            self.update_byte(byte);
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Crc16(bytes) => bytes,
+            Self::Crc32(bytes) => bytes,
         }
     }
 
-    /// Updates the CRC state with a single byte.
-    pub fn update_byte(&mut self, byte: u8) {
-        self.crc = crc32_update(self.crc, byte);
-    }
-
-    /// Finalizes the CRC calculation and returns the checksum.
-    #[must_use]
-    pub const fn finalize(&self) -> u32 {
-        !self.crc
+    pub(crate) fn verify(self, received: &[u8]) -> Result<(), Error> {
+        if self.as_bytes() == received {
+            return Ok(());
+        }
+        Err(match self {
+            Self::Crc16(_) => Error::UnexpectedCrc16,
+            Self::Crc32(_) => Error::UnexpectedCrc32,
+        })
     }
 }
 
