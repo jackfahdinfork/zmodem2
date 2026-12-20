@@ -13,7 +13,7 @@ PLATFORMS ?=
 CARGO_TARGET_DIR ?= target
 export CARGO CARGO_ZIGBUILD ZIG CONTAINER PLATFORMS CI_PACKAGE CI_WINDOWS CARGO_TARGET_DIR VERSION
 
-.PHONY: all help check test ci clippy format docs package release update install uninstall clean
+.PHONY: all help check test ci clippy format docs package publish release update install uninstall clean
 
 all: ## Build both crates
 	$(CARGO) build --workspace --locked
@@ -46,6 +46,9 @@ ci: ## Run CI locally, including packages with CI_PACKAGE=1
 
 package: ## Build selected release packages from a clean HEAD
 	./scripts/package.sh
+
+publish: ## Publish verified packages for the signed tag at HEAD
+	./scripts/publish.sh
 
 release: ## Prepare and sign the next release (VERSION=x.y.z)
 	./scripts/release.sh "$$VERSION"
