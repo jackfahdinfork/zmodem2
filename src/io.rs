@@ -1,29 +1,57 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2023-2025 Jarkko Sakkinen
 
-//! Internal traits for non-blocking byte I/O over the crate's in-memory
-//! slice reader and buffer writer.
+//! Output shared by the sender and receiver.
 
-use crate::Error;
+use crate::buffer::Buffer;
+use crate::header::Header;
+use crate::{Crc, Error};
 
-/// Write operations.
-pub(crate) trait Write {
-    /// Writes the entire buffer to the sink. Returns `Ok(None)` if no bytes
-    /// were written.
-    ///
-    /// # Errors
-    ///
-    /// * [`OutOfMemory`](crate::Error::OutOfMemory) when the sink is full
-    fn write_all(&mut self, buf: &[u8]) -> Result<Option<()>, Error>;
+/// One encoded frame, retained until the caller has written all of it.
+pub(crate) struct Output<const N: usize> {
+    buf: Buffer<N>,
+    offset: usize,
+}
 
-    /// Writes a single byte to the sink. Returns `Ok(None)` if no byte was
-    /// written.
-    ///
-    /// # Errors
-    ///
-    /// * [`OutOfMemory`](crate::Error::OutOfMemory) when the sink is full
-    fn write_byte(&mut self, value: u8) -> Result<Option<()>, Error> {
-        self.write_all(&[value])
+impl<const N: usize> Output<N> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            buf: Buffer::new(),
+            offset: 0,
+        }
+    }
+
+    pub(crate) fn pending(&self) -> &[u8] {
+        &self.buf[self.offset..]
+    }
+
+    pub(crate) fn consume(&mut self, n: usize) {
+        if n >= self.pending().len() {
+            self.buf.clear();
+            self.offset = 0;
+        } else {
+            self.offset += n;
+        }
+    }
+
+    pub(crate) fn replace<const M: usize>(&mut self, bytes: &[u8; M]) {
+        self.buf.replace(bytes);
+        self.offset = 0;
+    }
+
+    pub(crate) fn header(&mut self, header: Header, crc: &mut impl Crc) -> Result<(), Error> {
+        self.queue(|buf| header.write(buf, crc))
+    }
+
+    /// Never expose a partially encoded frame to the caller.
+    pub(crate) fn queue(
+        &mut self,
+        encode: impl FnOnce(&mut Buffer<N>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if !self.buf.is_empty() {
+            return Err(Error::Backpressure);
+        }
+        encode(&mut self.buf).inspect_err(|_| self.buf.clear())
     }
 }
 

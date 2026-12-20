@@ -6,7 +6,6 @@
 
 use crate::ABORT_SEQUENCE;
 use crate::api::{Action, Event, FileInfo, Position};
-use crate::buffer::Buffer;
 use crate::crc::{Crc, SoftwareCrc};
 use crate::error::Error;
 use crate::file::{Metadata, encode_metadata, write_zfile};
@@ -14,10 +13,11 @@ use crate::header::{
     Encoding, Frame, Header, ZDATA_HEADER, ZEOF_HEADER, ZFIN_HEADER, ZNAK_HEADER, ZRQINIT_HEADER,
     Zrinit,
 };
+use crate::io::Output;
 use crate::session::{FileRequest, SenderEvent, SenderPhase};
 use crate::wire::{
-    BufferWriter, HeaderReader, SUBPACKET_MAX_SIZE, SUBPACKET_PER_ACK, SliceReader, SubpacketType,
-    WIRE_BUF_SIZE, write_subpacket,
+    HeaderReader, SUBPACKET_MAX_SIZE, SUBPACKET_PER_ACK, SliceReader, SubpacketType, WIRE_BUF_SIZE,
+    write_subpacket,
 };
 use core::cmp::min;
 
@@ -29,8 +29,7 @@ pub struct Sender<C = SoftwareCrc> {
     file_size: u32,
     max_subpacket_size: usize,
     max_subpackets_per_ack: usize,
-    outgoing: Buffer<WIRE_BUF_SIZE>,
-    outgoing_offset: usize,
+    outgoing: Output<WIRE_BUF_SIZE>,
     header_reader: HeaderReader,
     pending_event: Option<SenderEvent>,
     pending_finish: bool,
@@ -63,15 +62,14 @@ impl<C: Crc> Sender<C> {
             file_size: 0,
             max_subpacket_size: SUBPACKET_MAX_SIZE,
             max_subpackets_per_ack: SUBPACKET_PER_ACK,
-            outgoing: Buffer::<WIRE_BUF_SIZE>::new(),
-            outgoing_offset: 0,
+            outgoing: Output::new(),
             header_reader: HeaderReader::new(),
             pending_event: None,
             pending_finish: false,
             streaming_window: SUBPACKET_PER_ACK,
             streaming_window_enabled: false,
         };
-        sender.queue_zrqinit()?;
+        sender.queue_header(ZRQINIT_HEADER)?;
         Ok(sender)
     }
 
@@ -105,7 +103,7 @@ impl<C: Crc> Sender<C> {
         {
             return Err(Error::InvalidState);
         }
-        if self.state == SenderPhase::ReadyForFile && self.outgoing() {
+        if self.state == SenderPhase::ReadyForFile && !self.outgoing.pending().is_empty() {
             return Err(Error::Backpressure);
         }
         self.file_size = encode_metadata(&mut self.metadata, info)?;
@@ -123,7 +121,7 @@ impl<C: Crc> Sender<C> {
     /// * [`Backpressure`](crate::Error::Backpressure) when outgoing bytes are still pending
     pub fn finish(&mut self) -> Result<(), Error> {
         if self.state == SenderPhase::ReadyForFile {
-            self.queue_zfin()?;
+            self.queue_header(ZFIN_HEADER)?;
             self.state = SenderPhase::WaitFinish;
         }
         self.pending_finish = true;
@@ -144,10 +142,6 @@ impl<C: Crc> Sender<C> {
         if data.is_empty() || data.len() > request.len {
             return Err(Error::UnexpectedEof);
         }
-        if self.outgoing() {
-            return Err(Error::Backpressure);
-        }
-
         let offset = request.offset;
         let next_offset = offset
             .checked_add(u32::try_from(data.len()).map_err(|_| Error::OutOfMemory)?)
@@ -162,7 +156,12 @@ impl<C: Crc> Sender<C> {
             SubpacketType::ZCRCG
         };
 
-        self.queue_zdata(offset, data, kind, request.needs_header)?;
+        self.outgoing.queue(|out| {
+            if request.needs_header {
+                ZDATA_HEADER.with_count(offset).write(out, &mut self.crc)?;
+            }
+            write_subpacket(out, &mut self.crc, Encoding::ZBIN32, kind, data)
+        })?;
         if is_last_in_frame {
             self.state = SenderPhase::WaitFileAck;
         } else {
@@ -188,7 +187,7 @@ impl<C: Crc> Sender<C> {
         let mut reader = SliceReader::new(input);
 
         loop {
-            if self.outgoing()
+            if !self.outgoing.pending().is_empty()
                 || self.pending_event.is_some()
                 || matches!(self.state, SenderPhase::Done | SenderPhase::NeedFileData(_))
             {
@@ -200,7 +199,7 @@ impl<C: Crc> Sender<C> {
                 Ok(Some(header)) => header,
                 Ok(None) => break,
                 Err(e) => {
-                    self.queue_nak()?;
+                    self.queue_header(ZNAK_HEADER)?;
                     return Err(e);
                 }
             };
@@ -215,58 +214,39 @@ impl<C: Crc> Sender<C> {
         Ok(reader.consumed())
     }
 
-    /// Returns pending outgoing bytes.
-    fn drain_outgoing(&self) -> &[u8] {
-        &self.outgoing[self.outgoing_offset..]
-    }
-
-    /// Reports that `n` outgoing bytes from the last [`Action::WriteWire`] were
-    /// written to the transport.
+    /// Marks the first `n` bytes of the last [`Action::WriteWire`] as
+    /// written.
     pub fn wire_written(&mut self, n: usize) {
-        let remaining = self.outgoing.len().saturating_sub(self.outgoing_offset);
-        let n = min(n, remaining);
-        self.outgoing_offset += n;
-        if self.outgoing_offset >= self.outgoing.len() {
-            self.outgoing.clear();
-            self.outgoing_offset = 0;
-        }
+        self.outgoing.consume(n);
     }
 
-    /// Signals that the protocol response timeout expired.
-    ///
-    /// While still waiting for the receiver to initialize, this re-queues the
-    /// `ZRQINIT` handshake.
+    /// Resends `ZRQINIT` if the receiver has not answered it and no output is
+    /// pending. Call it when the receiver has been silent too long.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::OutOfMemory`] if the handshake exceeds the wire buffer.
+    /// Returns [`Error::OutOfMemory`] if `ZRQINIT` does not fit in the output
+    /// buffer.
     pub fn timeout(&mut self) -> Result<(), Error> {
-        if self.state == SenderPhase::WaitReceiverInit && !self.outgoing() {
-            self.queue_zrqinit()?;
+        if self.state == SenderPhase::WaitReceiverInit && self.outgoing.pending().is_empty() {
+            self.queue_header(ZRQINIT_HEADER)?;
         }
         Ok(())
     }
 
-    /// Aborts the current session.
-    ///
-    /// Outgoing bytes not yet written are dropped and the cancel sequence
-    /// (ten CAN, then ten backspaces, as lrzsz sends it) is queued, so the
-    /// other end stops too: [`poll`](Self::poll) returns it as
-    /// [`Action::WriteWire`] before [`Event::Aborted`].
+    /// Cancels the session. The sender drops pending output and queues ten
+    /// CAN bytes and ten backspaces, which `poll` returns before
+    /// [`Event::Aborted`].
     pub fn abort(&mut self) {
-        self.state = SenderPhase::Done;
+        self.on_abort();
         self.outgoing.replace(&ABORT_SEQUENCE);
-        self.outgoing_offset = 0;
-        self.pending_event = Some(SenderEvent::Aborted);
     }
 
-    /// Returns the next action the caller must perform.
-    ///
-    /// Write the final `OO` or cancellation sequence before reporting the
-    /// terminal event. File events precede the next frame.
+    /// Returns the next [`Action`].
     pub fn poll(&mut self) -> Action<'_> {
-        if self.state == SenderPhase::Done && self.outgoing() {
-            return Action::WriteWire(self.drain_outgoing());
+        let pending = self.outgoing.pending();
+        if self.state == SenderPhase::Done && !pending.is_empty() {
+            return Action::WriteWire(pending);
         }
         if let Some(event) = self.pending_event.take() {
             return Action::Event(match event {
@@ -276,8 +256,8 @@ impl<C: Crc> Sender<C> {
             });
         }
 
-        if self.outgoing() {
-            return Action::WriteWire(self.drain_outgoing());
+        if !pending.is_empty() {
+            return Action::WriteWire(pending);
         }
 
         if let SenderPhase::NeedFileData(request) = self.state {
@@ -290,66 +270,17 @@ impl<C: Crc> Sender<C> {
         Action::Idle
     }
 
-    fn outgoing(&self) -> bool {
-        self.outgoing_offset < self.outgoing.len()
-    }
-
-    fn queue_writer(&mut self) -> Result<(BufferWriter<'_, WIRE_BUF_SIZE>, &mut C), Error> {
-        if self.outgoing() {
-            return Err(Error::Backpressure);
-        }
-        Ok((BufferWriter::new(&mut self.outgoing), &mut self.crc))
-    }
-
     fn queue_header(&mut self, header: Header) -> Result<(), Error> {
-        let (mut writer, crc) = self.queue_writer()?;
-        if header.write(&mut writer, crc)?.is_none() {
-            return Err(Error::OutOfMemory);
-        }
-        Ok(())
-    }
-
-    fn queue_zrqinit(&mut self) -> Result<(), Error> {
-        self.queue_header(ZRQINIT_HEADER)
+        self.outgoing.header(header, &mut self.crc)
     }
 
     fn queue_zfile(&mut self) -> Result<(), Error> {
-        let mut writer = BufferWriter::new(&mut self.outgoing);
-        write_zfile(&mut writer, &mut self.crc, &self.metadata)?.ok_or(Error::OutOfMemory)
-    }
-
-    fn queue_zdata(
-        &mut self,
-        offset: u32,
-        data: &[u8],
-        kind: SubpacketType,
-        include_header: bool,
-    ) -> Result<(), Error> {
-        let (mut writer, crc) = self.queue_writer()?;
-        if include_header
-            && ZDATA_HEADER
-                .with_count(offset)
-                .write(&mut writer, crc)?
-                .is_none()
-        {
-            return Err(Error::OutOfMemory);
-        }
-        if write_subpacket(&mut writer, crc, Encoding::ZBIN32, kind, data)?.is_none() {
-            return Err(Error::OutOfMemory);
-        }
-        Ok(())
+        self.outgoing
+            .queue(|out| write_zfile(out, &mut self.crc, Encoding::ZBIN32, &self.metadata))
     }
 
     fn queue_zeof(&mut self, offset: u32) -> Result<(), Error> {
         self.queue_header(ZEOF_HEADER.with_count(offset))
-    }
-
-    fn queue_zfin(&mut self) -> Result<(), Error> {
-        self.queue_header(ZFIN_HEADER)
-    }
-
-    fn queue_nak(&mut self) -> Result<(), Error> {
-        self.queue_header(ZNAK_HEADER)
     }
 
     fn handle_header(&mut self, header: Header) -> Result<(), Error> {
@@ -376,7 +307,7 @@ impl<C: Crc> Sender<C> {
             }
             _ => {
                 if self.state == SenderPhase::WaitReceiverInit {
-                    self.queue_zrqinit()?;
+                    self.queue_header(ZRQINIT_HEADER)?;
                 }
                 Ok(())
             }
@@ -432,7 +363,7 @@ impl<C: Crc> Sender<C> {
     fn on_zrpos(&mut self, offset: u32) -> Result<(), Error> {
         match self.state {
             SenderPhase::WaitReceiverInit => {
-                self.queue_zrqinit()?;
+                self.queue_header(ZRQINIT_HEADER)?;
             }
             SenderPhase::WaitFilePos | SenderPhase::WaitFileAck => {
                 let remaining = self

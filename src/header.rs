@@ -2,20 +2,19 @@
 // Copyright (c) 2017-2020 Alexey Arbuzov
 // Copyright (c) 2023-2025 Jarkko Sakkinen
 
-//! ZMODEM protocol header, encoding, and frame definitions.
+//! Frame headers and their encoding.
 
 use crate::buffer::Buffer;
 use crate::crc::{Checksum, Crc};
 use crate::error::Error;
-use crate::io::Write;
 use crate::zdle;
 use crate::{XON, ZDLE, ZPAD};
 use bitflags::bitflags;
 
-/// Buffer size with enough capacity for an escaped header
-pub(crate) const HEADER_SIZE: usize = 32;
-/// The size of the header payload (frame type + flags).
+/// Frame type and four flag bytes.
 pub(crate) const HEADER_PAYLOAD_SIZE: usize = 5;
+/// The longest unescaped header is a hexadecimal CRC-16 header.
+pub(crate) const HEADER_SIZE: usize = Header::read_size(Encoding::ZHEX);
 
 pub(crate) const ZACK_HEADER: Header = Header::new(Encoding::ZHEX, Frame::ZACK, [0; 4]);
 pub(crate) const ZDATA_HEADER: Header = Header::new(Encoding::ZBIN32, Frame::ZDATA, [0; 4]);
@@ -25,9 +24,7 @@ pub(crate) const ZNAK_HEADER: Header = Header::new(Encoding::ZHEX, Frame::ZNAK, 
 pub(crate) const ZRPOS_HEADER: Header = Header::new(Encoding::ZHEX, Frame::ZRPOS, [0; 4]);
 pub(crate) const ZRQINIT_HEADER: Header = Header::new(Encoding::ZHEX, Frame::ZRQINIT, [0; 4]);
 
-/// Data structure for holding a ZMODEM protocol header, which begins a frame,
-/// and is followed optionally by a variable number of subpackets.
-#[repr(C)]
+/// The header that starts a frame. Subpackets can follow it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Header {
     encoding: Encoding,
@@ -36,7 +33,6 @@ pub struct Header {
 }
 
 impl Header {
-    /// Creates a new instance
     #[must_use]
     pub const fn new(encoding: Encoding, frame: Frame, flags: [u8; 4]) -> Self {
         Self {
@@ -46,73 +42,64 @@ impl Header {
         }
     }
 
-    /// Returns `Encoding` of the frame
     #[must_use]
     pub const fn encoding(self) -> Encoding {
         self.encoding
     }
 
-    /// Returns `Frame`, containing the frame type
     #[must_use]
     pub const fn frame(self) -> Frame {
         self.frame
     }
 
-    /// Returns count for the frame types using this field
+    /// Returns the flags as a little-endian number, such as a file offset.
     #[must_use]
     pub const fn count(self) -> u32 {
         u32::from_le_bytes(self.flags)
     }
 
-    /// Encodes and writes the header to the sink.
-    ///
-    /// # Errors
-    ///
-    /// * [`OutOfMemory`](crate::Error::OutOfMemory) when the sink is full
-    pub(crate) fn write<P>(self, port: &mut P, crc: &mut impl Crc) -> Result<Option<()>, Error>
-    where
-        P: Write + ?Sized,
-    {
-        if write_header_start(port, self.encoding)?.is_none() {
-            return Ok(None);
-        }
-
-        let mut out: Buffer<HEADER_SIZE> = Buffer::new();
-        out.push(self.frame as u8).map_err(|_| Error::OutOfMemory)?;
-        out.extend_from_slice(&self.flags)
-            .map_err(|_| Error::OutOfMemory)?;
-
-        let checksum = Checksum::compute(crc, self.encoding, &out, None);
-        out.extend_from_slice(checksum.as_bytes())
-            .map_err(|_| Error::OutOfMemory)?;
-
+    pub(crate) fn write<const N: usize>(
+        self,
+        out: &mut Buffer<N>,
+        crc: &mut impl Crc,
+    ) -> Result<(), Error> {
+        let [a, b, c, d] = self.flags;
+        let payload = [self.frame as u8, a, b, c, d];
+        let checksum = Checksum::compute(crc, self.encoding, &payload, None);
         if self.encoding == Encoding::ZHEX {
-            let mut hex_buf = [0u8; HEADER_SIZE];
-            let len = out.len() * 2;
-            let hex = &mut hex_buf.get_mut(..len).ok_or(Error::UnexpectedEof)?;
-            hex::encode_to_slice(&out, hex).map_err(|_| Error::OutOfMemory)?;
-            if write_slice_escaped(port, hex)?.is_none() {
-                return Ok(None);
+            out.extend_from_slice(&[ZPAD, ZPAD, ZDLE, self.encoding as u8])?;
+            let mut digits = [0; HEADER_SIZE];
+            let (body, check) = digits.split_at_mut(2 * HEADER_PAYLOAD_SIZE);
+            hex::encode_to_slice(payload, body).map_err(|_| Error::OutOfMemory)?;
+            hex::encode_to_slice(checksum.as_bytes(), check).map_err(|_| Error::OutOfMemory)?;
+            out.extend_from_slice(&digits)?;
+            out.extend_from_slice(b"\r\n")?;
+            if !matches!(self.frame, Frame::ZACK | Frame::ZFIN) {
+                out.push(XON)?;
             }
-
-            if write_header_end_hex(port, self.frame)?.is_none() {
-                return Ok(None);
-            }
-        } else if write_slice_escaped(port, &out)?.is_none() {
-            return Ok(None);
+            Ok(())
+        } else {
+            out.extend_from_slice(&[ZPAD, ZDLE, self.encoding as u8])?;
+            write_slice_escaped(out, &payload)?;
+            write_slice_escaped(out, checksum.as_bytes())
         }
-
-        Ok(Some(()))
     }
 
-    /// Returns a new instance with the flags substitude with a count
-    /// for the frame types using this field.
+    pub(crate) fn zrinit(buffer_len: u16, overlapped_io: bool) -> Self {
+        let mut caps = Zrinit::CANFDX | Zrinit::CANFC32;
+        caps.set(Zrinit::CANOVIO, overlapped_io);
+        let [lo, hi] = buffer_len.to_le_bytes();
+        Self::new(Encoding::ZHEX, Frame::ZRINIT, [lo, hi, 0, caps.bits()])
+    }
+
+    /// Returns the header with `count` as its flags. See [`Header::count`].
     #[must_use]
     pub const fn with_count(self, count: u32) -> Self {
         Header::new(self.encoding, self.frame, count.to_le_bytes())
     }
 
-    /// Returns the serialized size of the header payload (payload + CRC)
+    /// Returns the length of the payload and checksum after the encoding
+    /// byte, once unescaped.
     pub(crate) const fn read_size(encoding: Encoding) -> usize {
         match encoding {
             Encoding::ZBIN => HEADER_PAYLOAD_SIZE + 2,
@@ -122,7 +109,8 @@ impl Header {
     }
 }
 
-/// The ZMODEM protocol frame encoding
+/// Header encoding: binary with CRC-16 or CRC-32, or hexadecimal with
+/// CRC-16.
 #[repr(u8)]
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -148,47 +136,46 @@ impl TryFrom<u8> for Encoding {
 #[repr(u8)]
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Clone, Copy, Debug, PartialEq)]
-/// Frame types
 pub enum Frame {
-    /// Request receive init
+    /// Sender requests `ZRINIT`.
     ZRQINIT = 0,
-    /// Receiver capabilities and packet size
+    /// Receiver capabilities and buffer length.
     ZRINIT = 1,
-    /// Send init sequence (optional)
+    /// Sender options, followed by a subpacket.
     ZSINIT = 2,
-    /// ACK to above
+    /// Acknowledges `ZSINIT` or a subpacket.
     ZACK = 3,
-    /// File name from sender
+    /// File offer, followed by a subpacket.
     ZFILE = 4,
-    /// To sender: skip this file
+    /// Receiver declines the offer.
     ZSKIP = 5,
-    /// Last packet was garbled
+    /// The last header was corrupt.
     ZNAK = 6,
-    /// Abort batch transfers
+    /// Abort the batch.
     ZABORT = 7,
-    /// Finish session
+    /// End the session.
     ZFIN = 8,
-    /// Resume data trans at this position
+    /// Receiver requests data from an offset.
     ZRPOS = 9,
-    /// Data packet(s) follow
+    /// File data from an offset, in the subpackets that follow.
     ZDATA = 10,
-    /// End of file
+    /// End of the file at an offset.
     ZEOF = 11,
-    /// Fatal Read or Write error Detected
+    /// Fatal I/O error.
     ZFERR = 12,
-    /// Request for file CRC and response
+    /// File CRC request or response.
     ZCRC = 13,
-    /// Receiver's Challenge
+    /// Receiver's challenge.
     ZCHALLENGE = 14,
-    /// Request is complete
+    /// Command completed.
     ZCOMPL = 15,
-    /// Other end canned session with CAN*5
+    /// The peer sent five CAN bytes.
     ZCAN = 16,
-    /// Request for free bytes on filesystem
+    /// Request for free storage space.
     ZFREECNT = 17,
-    /// Command from sending program
+    /// Command for the receiver to run.
     ZCOMMAND = 18,
-    /// Output to standard error, data follows
+    /// Text for standard error, in the subpacket that follows.
     ZSTDERR = 19,
 }
 
@@ -223,80 +210,38 @@ impl TryFrom<u8> for Frame {
 }
 
 bitflags! {
-    /// `ZRINIT` flags
+    /// `ZRINIT` capability flags.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct Zrinit: u8 {
-        /// Can send and receive in full-duplex
+        /// Full duplex.
         const CANFDX = 0x01;
-        /// Can receive data in parallel with disk I/O
+        /// Receives data while writing to storage.
         const CANOVIO = 0x02;
-        /// Can send a break signal
+        /// Sends a break signal.
         const CANBRK = 0x04;
-        /// Can decrypt
+        /// Decrypts.
         const CANCRY = 0x08;
-        /// Can uncompress
+        /// Decompresses.
         const CANLZW = 0x10;
-        /// Can use 32-bit frame check
+        /// Supports CRC-32.
         const CANFC32 = 0x20;
-        /// Expects control character to be escaped
+        /// Requires escaped control characters.
         const ESCCTL = 0x40;
-        /// Expects 8th bit to be escaped
+        /// Requires escaped bytes with the eighth bit set.
         const ESC8 = 0x80;
     }
 }
 
-fn write_header_start<P>(port: &mut P, encoding: Encoding) -> Result<Option<()>, Error>
-where
-    P: Write + ?Sized,
-{
-    if port.write_byte(ZPAD)?.is_none() {
-        return Ok(None);
-    }
-    if encoding == Encoding::ZHEX && port.write_byte(ZPAD)?.is_none() {
-        return Ok(None);
-    }
-    if port.write_byte(ZDLE)?.is_none() {
-        return Ok(None);
-    }
-    port.write_byte(encoding as u8)
-}
-
-fn write_header_end_hex<P>(port: &mut P, frame: Frame) -> Result<Option<()>, Error>
-where
-    P: Write + ?Sized,
-{
-    if port.write_byte(b'\r')?.is_none() {
-        return Ok(None);
-    }
-    if port.write_byte(b'\n')?.is_none() {
-        return Ok(None);
-    }
-    if frame != Frame::ZACK && frame != Frame::ZFIN && port.write_byte(XON)?.is_none() {
-        return Ok(None);
-    }
-    Ok(Some(()))
-}
-
-pub(crate) fn write_slice_escaped<P>(port: &mut P, buf: &[u8]) -> Result<Option<()>, Error>
-where
-    P: Write + ?Sized,
-{
-    for value in buf {
-        if write_byte_escaped(port, *value)?.is_none() {
-            return Ok(None);
+pub(crate) fn write_slice_escaped<const N: usize>(
+    out: &mut Buffer<N>,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    for &byte in bytes {
+        let escaped = zdle::ZDLE_TABLE[usize::from(byte)];
+        if escaped != byte {
+            out.push(ZDLE)?;
         }
+        out.push(escaped)?;
     }
-
-    Ok(Some(()))
-}
-
-pub(crate) fn write_byte_escaped<P>(port: &mut P, value: u8) -> Result<Option<()>, Error>
-where
-    P: Write + ?Sized,
-{
-    let escaped = zdle::ZDLE_TABLE[value as usize];
-    if escaped != value && port.write_byte(ZDLE)?.is_none() {
-        return Ok(None);
-    }
-    port.write_byte(escaped)
+    Ok(())
 }

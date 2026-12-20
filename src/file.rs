@@ -2,19 +2,18 @@
 // Copyright (c) 2017-2020 Alexey Arbuzov
 // Copyright (c) 2023-2026 Jarkko Sakkinen
 
-//! ZMODEM file metadata helpers.
+//! Encoding and parsing of `ZFILE` offers.
 
 use crate::api::FileInfo;
 use crate::buffer::Buffer;
 use crate::crc::Crc;
 use crate::error::Error;
 use crate::header::{Encoding, Frame, Header};
-use crate::io::Write;
 use crate::wire::{SubpacketType, write_subpacket};
 use core::fmt::Write as _;
 
 const NAME_CAP: usize = 256;
-// Allow two NULs, a decimal u32 size and two space-prefixed octal u32 fields.
+// The name, two NULs, a decimal size and two octal fields with spaces.
 pub(crate) type Metadata = Buffer<{ NAME_CAP + 2 + 10 + 2 * 12 }>;
 
 fn parse_unsigned(bytes: &[u8], radix: u32) -> Option<u32> {
@@ -36,39 +35,35 @@ pub(crate) fn parse_file_size(bytes: &[u8]) -> Result<u32, Error> {
     parse_unsigned(bytes, 10).ok_or(Error::MalformedFileSize)
 }
 
-/// Encode the offer once so the caller can release the filename immediately.
+/// Encodes `info` as a `ZFILE` subpacket payload and returns the file size.
 pub(crate) fn encode_metadata(buf: &mut Metadata, info: FileInfo<'_>) -> Result<u32, Error> {
     let size = info.size.ok_or(Error::UnsupportedFeature)?.get();
     if info.name.is_empty() || info.name.len() > NAME_CAP || info.name.contains(&0) {
         return Err(Error::MalformedFileName);
     }
     buf.clear();
-    buf.extend_from_slice(info.name)
-        .map_err(|_| Error::OutOfMemory)?;
+    buf.extend_from_slice(info.name)?;
     write!(buf, "\0{size}").map_err(|_| Error::OutOfMemory)?;
     if info.modified.is_some() || info.mode.is_some() {
-        // Mode is positional. Zero marks an unknown modification time.
+        // The mode follows the modification time, so zero fills a missing
+        // time.
         write!(buf, " {:o}", info.modified.unwrap_or(0)).map_err(|_| Error::OutOfMemory)?;
     }
     if let Some(mode) = info.mode {
         write!(buf, " {mode:o}").map_err(|_| Error::OutOfMemory)?;
     }
-    buf.push(0).map_err(|_| Error::OutOfMemory)?;
+    buf.push(0)?;
     Ok(size)
 }
 
-pub(crate) fn write_zfile(
-    port: &mut impl Write,
+pub(crate) fn write_zfile<const N: usize>(
+    out: &mut Buffer<N>,
     crc: &mut impl Crc,
-    buf: &[u8],
-) -> Result<Option<()>, Error> {
-    if Header::new(Encoding::ZBIN32, Frame::ZFILE, [0; 4])
-        .write(port, crc)?
-        .is_none()
-    {
-        return Ok(None);
-    }
-    write_subpacket(port, crc, Encoding::ZBIN32, SubpacketType::ZCRCW, buf)
+    encoding: Encoding,
+    metadata: &[u8],
+) -> Result<(), Error> {
+    Header::new(encoding, Frame::ZFILE, [0; 4]).write(out, crc)?;
+    write_subpacket(out, crc, encoding, SubpacketType::ZCRCW, metadata)
 }
 
 #[cfg(test)]

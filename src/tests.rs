@@ -12,14 +12,13 @@ use alloc::{vec, vec::Vec};
 use crate::buffer::Buffer;
 use crate::header::{Encoding, Frame, Header, Zrinit};
 use crate::receiver::MAX_ZRPOS_RETRIES;
-use crate::wire::{BufferWriter, HeaderReader, SliceReader, SubpacketType};
+use crate::wire::{HeaderReader, SliceReader, SubpacketType};
 use crate::{Action, Error, Event, FileInfo, Position, Receiver, Sender, SoftwareCrc, ZDLE, ZPAD};
 use rstest::rstest;
 
 fn write_header(header: Header) -> Vec<u8> {
     let mut buf = Buffer::<64>::new();
-    let mut writer = BufferWriter::new(&mut buf);
-    assert_eq!(header.write(&mut writer, &mut SoftwareCrc), Ok(Some(())));
+    header.write(&mut buf, &mut SoftwareCrc).unwrap();
     buf.to_vec()
 }
 

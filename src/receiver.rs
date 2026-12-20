@@ -10,11 +10,10 @@ use crate::crc::{Checksum, Crc, SoftwareCrc};
 use crate::error::Error;
 use crate::file::{parse_file_size, parse_octal};
 use crate::header::{Encoding, Frame, Header, ZACK_HEADER, ZFIN_HEADER, ZNAK_HEADER, ZRPOS_HEADER};
-use crate::io::Read;
+use crate::io::{Output, Read};
 use crate::session::{ReceiverEvent, ReceiverPhase, SubpacketPhase};
 use crate::wire::{
-    BufferWriter, HeaderReader, MAX_HEADER_ESCAPED, RxCrc, SUBPACKET_MAX_SIZE, SliceReader,
-    SubpacketType, write_zrinit,
+    HeaderReader, MAX_HEADER_ESCAPED, RxCrc, SUBPACKET_MAX_SIZE, SliceReader, SubpacketType,
 };
 use crate::{ABORT_SEQUENCE, ZDLE, zdle};
 use core::cmp::min;
@@ -29,8 +28,7 @@ pub struct Receiver<C = SoftwareCrc> {
     header_reader: HeaderReader,
     subpacket_state: SubpacketPhase,
     crc: C,
-    outgoing: Buffer<MAX_HEADER_ESCAPED>,
-    outgoing_offset: usize,
+    outgoing: Output<MAX_HEADER_ESCAPED>,
     pending_event: Option<ReceiverEvent>,
     buffer_len: u16,
     overlapped_io: bool,
@@ -96,8 +94,7 @@ impl<C: Crc> Receiver<C> {
             header_reader: HeaderReader::new(),
             subpacket_state: SubpacketPhase::Idle,
             crc,
-            outgoing: Buffer::new(),
-            outgoing_offset: 0,
+            outgoing: Output::new(),
             pending_event: None,
             buffer_len,
             overlapped_io,
@@ -195,7 +192,7 @@ impl<C: Crc> Receiver<C> {
                     Ok(Some(header)) => self.handle_header(header)?,
                     Ok(None) => break,
                     Err(err) => {
-                        self.queue_nak()?;
+                        self.queue_header(ZNAK_HEADER)?;
                         return Err(err);
                     }
                 }
@@ -204,21 +201,10 @@ impl<C: Crc> Receiver<C> {
         Ok(reader.consumed())
     }
 
-    /// Returns pending outgoing bytes.
-    fn drain_outgoing(&self) -> &[u8] {
-        &self.outgoing[self.outgoing_offset..]
-    }
-
-    /// Reports that `n` outgoing bytes from the last [`Action::WriteWire`] were
-    /// written to the transport.
+    /// Marks the first `n` bytes of the last [`Action::WriteWire`] as
+    /// written.
     pub fn wire_written(&mut self, n: usize) {
-        let remaining = self.outgoing.len().saturating_sub(self.outgoing_offset);
-        let n = min(n, remaining);
-        self.outgoing_offset += n;
-        if self.outgoing_offset >= self.outgoing.len() {
-            self.outgoing.clear();
-            self.outgoing_offset = 0;
-        }
+        self.outgoing.consume(n);
     }
 
     /// Returns pending file data bytes.
@@ -250,55 +236,45 @@ impl<C: Crc> Receiver<C> {
         self.finish_subpacket(packet)
     }
 
-    /// Signals that the protocol response timeout expired.
-    ///
-    /// Retry `ZRINIT` while waiting for an offer, or `ZFIN` while waiting
-    /// for the sender's final `OO`. A pending write takes priority.
+    /// Resends `ZRINIT` while waiting for an offer, or `ZFIN` while waiting
+    /// for the final `OO`, unless output is pending. Call it when the sender
+    /// has been silent too long.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::OutOfMemory`] if the handshake exceeds the wire buffer.
+    /// Returns [`Error::OutOfMemory`] if the frame does not fit in the output
+    /// buffer.
     pub fn timeout(&mut self) -> Result<(), Error> {
-        if self.outgoing() {
+        if !self.outgoing.pending().is_empty() {
             return Ok(());
         }
         match self.state {
             ReceiverPhase::SessionBegin | ReceiverPhase::FileBegin => self.queue_zrinit(),
-            ReceiverPhase::WaitOverAndOut { .. } => self.queue_zfin(),
+            ReceiverPhase::WaitOverAndOut { .. } => self.queue_header(ZFIN_HEADER),
             _ => Ok(()),
         }
     }
 
-    /// Aborts the current session.
-    ///
-    /// Outgoing bytes not yet written are dropped and the cancel sequence
-    /// (ten CAN, then ten backspaces, as lrzsz sends it) is queued, so the
-    /// other end stops too: [`poll`](Self::poll) returns it as
-    /// [`Action::WriteWire`] before [`Event::Aborted`].
+    /// Cancels the session. The receiver drops pending output and queues ten
+    /// CAN bytes and ten backspaces, which `poll` returns before
+    /// [`Event::Aborted`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::OutOfMemory`] if the cancel sequence exceeds the wire buffer.
+    /// This operation is infallible. The result is kept for compatibility.
     pub fn abort(&mut self) -> Result<(), Error> {
         self.state = ReceiverPhase::SessionEnd;
         self.subpacket_state = SubpacketPhase::Idle;
-        self.outgoing.clear();
-        self.outgoing_offset = 0;
-        self.outgoing
-            .extend_from_slice(&ABORT_SEQUENCE)
-            .map_err(|_| Error::OutOfMemory)?;
+        self.outgoing.replace(&ABORT_SEQUENCE);
         self.pending_event = Some(ReceiverEvent::Aborted);
         Ok(())
     }
 
-    /// Returns the next action the caller must perform.
-    ///
-    /// Pending events take priority, followed by outgoing wire bytes, then
-    /// received file bytes, and finally [`Action::Idle`] when there is no
-    /// immediate work.
+    /// Returns the next [`Action`].
     pub fn poll(&mut self) -> Action<'_> {
-        if self.pending_event == Some(ReceiverEvent::Aborted) && self.outgoing() {
-            return Action::WriteWire(self.drain_outgoing());
+        let pending = self.outgoing.pending();
+        if self.pending_event == Some(ReceiverEvent::Aborted) && !pending.is_empty() {
+            return Action::WriteWire(pending);
         }
         if let Some(event) = self.pending_event.take() {
             return Action::Event(match event {
@@ -319,8 +295,8 @@ impl<C: Crc> Receiver<C> {
             });
         }
 
-        if self.outgoing() {
-            return Action::WriteWire(self.drain_outgoing());
+        if !pending.is_empty() {
+            return Action::WriteWire(pending);
         }
 
         if !self.drain_file().is_empty() {
@@ -330,14 +306,10 @@ impl<C: Crc> Receiver<C> {
         Action::Idle
     }
 
-    fn outgoing(&self) -> bool {
-        self.outgoing_offset < self.outgoing.len()
-    }
-
     /// Returns `true` when no further wire input can be consumed until the
     /// caller drains outgoing bytes, persists file data, or pops events.
     fn blocked(&self) -> bool {
-        self.outgoing()
+        !self.outgoing.pending().is_empty()
             || self.pending_event.is_some()
             || !self.drain_file().is_empty()
             || matches!(
@@ -346,28 +318,12 @@ impl<C: Crc> Receiver<C> {
             )
     }
 
-    fn queue_writer(&mut self) -> Result<(BufferWriter<'_, MAX_HEADER_ESCAPED>, &mut C), Error> {
-        if self.outgoing() {
-            return Err(Error::Backpressure);
-        }
-        Ok((BufferWriter::new(&mut self.outgoing), &mut self.crc))
-    }
-
     fn queue_header(&mut self, header: Header) -> Result<(), Error> {
-        let (mut writer, crc) = self.queue_writer()?;
-        if header.write(&mut writer, crc)?.is_none() {
-            return Err(Error::OutOfMemory);
-        }
-        Ok(())
+        self.outgoing.header(header, &mut self.crc)
     }
 
     fn queue_zrinit(&mut self) -> Result<(), Error> {
-        let (buffer_len, overlapped_io) = (self.buffer_len, self.overlapped_io);
-        let (mut writer, crc) = self.queue_writer()?;
-        if write_zrinit(&mut writer, crc, buffer_len, overlapped_io)?.is_none() {
-            return Err(Error::OutOfMemory);
-        }
-        Ok(())
+        self.queue_header(Header::zrinit(self.buffer_len, self.overlapped_io))
     }
 
     fn queue_zrpos(&mut self, count: u32) -> Result<(), Error> {
@@ -376,14 +332,6 @@ impl<C: Crc> Receiver<C> {
 
     fn queue_zack(&mut self) -> Result<(), Error> {
         self.queue_header(ZACK_HEADER.with_count(self.count))
-    }
-
-    fn queue_zfin(&mut self) -> Result<(), Error> {
-        self.queue_header(ZFIN_HEADER)
-    }
-
-    fn queue_nak(&mut self) -> Result<(), Error> {
-        self.queue_header(ZNAK_HEADER)
     }
 
     fn handle_header(&mut self, header: Header) -> Result<(), Error> {
@@ -427,7 +375,7 @@ impl<C: Crc> Receiver<C> {
                     ReceiverPhase::SessionBegin | ReceiverPhase::FileBegin
                 ) =>
             {
-                self.queue_zfin()?;
+                self.queue_header(ZFIN_HEADER)?;
                 self.state = ReceiverPhase::WaitOverAndOut { first_o: false };
             }
             _ => {}

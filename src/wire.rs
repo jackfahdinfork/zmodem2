@@ -2,15 +2,15 @@
 // Copyright (c) 2017-2020 Alexey Arbuzov
 // Copyright (c) 2023-2026 Jarkko Sakkinen
 
-//! Incremental ZMODEM wire codec helpers.
+//! Incremental decoding and encoding of headers and subpackets.
 
 use crate::buffer::Buffer;
 use crate::crc::{Checksum, Crc};
 use crate::error::Error;
 use crate::header::{
-    Encoding, Frame, HEADER_PAYLOAD_SIZE, HEADER_SIZE, Header, Zrinit, write_slice_escaped,
+    Encoding, Frame, HEADER_PAYLOAD_SIZE, HEADER_SIZE, Header, write_slice_escaped,
 };
-use crate::io::{Read, Write};
+use crate::io::Read;
 use crate::zdle;
 use crate::{ZDLE, ZPAD};
 
@@ -239,36 +239,6 @@ impl Read for SliceReader<'_> {
     }
 }
 
-pub(crate) struct BufferWriter<'a, const N: usize> {
-    buf: &'a mut Buffer<N>,
-}
-
-impl<'a, const N: usize> BufferWriter<'a, N> {
-    pub(crate) fn new(buf: &'a mut Buffer<N>) -> Self {
-        Self { buf }
-    }
-}
-
-impl<const N: usize> Write for BufferWriter<'_, N> {
-    fn write_all(&mut self, buf: &[u8]) -> Result<Option<()>, Error> {
-        if buf.len() > self.buf.capacity() - self.buf.len() {
-            return Ok(None);
-        }
-        self.buf
-            .extend_from_slice(buf)
-            .map_err(|_| Error::OutOfMemory)?;
-        Ok(Some(()))
-    }
-
-    fn write_byte(&mut self, value: u8) -> Result<Option<()>, Error> {
-        if self.buf.len() == self.buf.capacity() {
-            return Ok(None);
-        }
-        self.buf.push(value).map_err(|_| Error::OutOfMemory)?;
-        Ok(Some(()))
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RxCrc {
     expected: Checksum,
@@ -368,63 +338,18 @@ pub(crate) fn decode_header(
     Ok(Header::new(encoding, frame, flags))
 }
 
-/// Writes ZRINIT. `buffer_len` is the advertised receiver buffer
-/// length in bytes, where zero means nonstop I/O (the sender may
-/// stream without waiting for acknowledgement); `overlapped_io` adds
-/// `CANOVIO` (storage is written while receiving).
-pub(crate) fn write_zrinit<P>(
-    port: &mut P,
-    crc: &mut impl Crc,
-    buffer_len: u16,
-    overlapped_io: bool,
-) -> Result<Option<()>, Error>
-where
-    P: Write + ?Sized,
-{
-    let mut zrinit = Zrinit::CANFDX | Zrinit::CANFC32;
-    if overlapped_io {
-        zrinit |= Zrinit::CANOVIO;
-    }
-    let buffer_size = buffer_len.to_le_bytes();
-    Header::new(
-        Encoding::ZHEX,
-        Frame::ZRINIT,
-        [buffer_size[0], buffer_size[1], 0, zrinit.bits()],
-    )
-    .write(port, crc)
-}
-
-/// Writes a subpacket.
-///
-/// # Errors
-///
-/// This function returns `Error::OutOfMemory` if the sink is full, or
-/// `Error::UnsupportedFeature` if `ZHEX` encoding is requested.
-pub(crate) fn write_subpacket<P>(
-    port: &mut P,
+pub(crate) fn write_subpacket<const N: usize>(
+    out: &mut Buffer<N>,
     crc: &mut impl Crc,
     encoding: Encoding,
     kind: SubpacketType,
     data: &[u8],
-) -> Result<Option<()>, Error>
-where
-    P: Write + ?Sized,
-{
+) -> Result<(), Error> {
     let kind = kind as u8;
-    if write_slice_escaped(port, data)?.is_none() {
-        return Ok(None);
-    }
-    if port.write_byte(ZDLE)?.is_none() {
-        return Ok(None);
-    }
-    if port.write_byte(kind)?.is_none() {
-        return Ok(None);
-    }
-    if encoding == Encoding::ZHEX {
-        return Err(Error::UnsupportedFeature);
-    }
+    write_slice_escaped(out, data)?;
+    out.extend_from_slice(&[ZDLE, kind])?;
     let checksum = Checksum::compute(crc, encoding, data, Some(kind));
-    write_slice_escaped(port, checksum.as_bytes())
+    write_slice_escaped(out, checksum.as_bytes())
 }
 
 #[cfg(test)]
