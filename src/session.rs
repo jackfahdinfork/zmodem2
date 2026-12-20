@@ -4,14 +4,14 @@
 
 //! States and pending events of the sender and the receiver.
 
+use crate::Position;
 use crate::header::Encoding;
 use crate::wire::{RxCrc, SubpacketType};
 
-/// A request for file data from the sender.
+/// File data to request from the caller.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FileRequest {
-    pub offset: u32,
-    pub len: usize,
+    pub offset: Position,
     pub packets_left: usize,
     pub needs_header: bool,
 }
@@ -58,7 +58,7 @@ pub(crate) enum SenderPhase {
     ReadyForFile,
     WaitFilePos,
     NeedFileData(FileRequest),
-    WaitFileAck,
+    WaitFileAck(Position),
     WaitFileDone,
     WaitFinish,
     Done,
