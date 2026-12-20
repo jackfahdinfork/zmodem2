@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3-0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2017-2020 Alexey Arbuzov
 // Copyright (c) 2023-2025 Jarkko Sakkinen
 
@@ -8,11 +8,11 @@
 
 use std::cmp::min;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const FILE_COUNT: usize = 10;
@@ -24,7 +24,7 @@ const NAME_PREFIX: &[&str] = &["Laser", "Neon", "Chrome", "Cosmic", "Turbo"];
 const NAME_POSTFIX: &[&str] = &["Rider", "Funk", "Dream", "Grid", "System"];
 const EXTENSIONS: &[&str] = &["dat", "BIN", "log", "TMP", "txt"];
 
-/// Creates a temporary file with a predictable, patterned content.
+/// Writes `size_bytes` of a repeating 0 to 255 byte pattern to `path`.
 fn create_test_file(path: &Path, size_bytes: usize) {
     let mut file = File::create(path).unwrap();
     let mut buffer = [0u8; 1024];
@@ -40,42 +40,28 @@ fn create_test_file(path: &Path, size_bytes: usize) {
     }
 }
 
-/// Asserts that two files have the same size and content.
 fn assert_files_equal(path1: &Path, path2: &Path) {
-    let meta1 = path1.metadata().unwrap();
-    let meta2 = path2.metadata().unwrap();
+    let mut source = File::open(path1).unwrap();
+    let mut dest = File::open(path2).unwrap();
     assert_eq!(
-        meta1.len(),
-        meta2.len(),
-        "File sizes do not match: {} vs {}",
-        meta1.len(),
-        meta2.len()
+        source.metadata().unwrap().len(),
+        dest.metadata().unwrap().len()
     );
-
-    let mut f1 = BufReader::new(File::open(path1).unwrap());
-    let mut f2 = BufReader::new(File::open(path2).unwrap());
-
+    let mut expected = [0; 8192];
+    let mut actual = [0; 8192];
     loop {
-        let buf1 = f1.fill_buf().unwrap();
-        let buf2 = f2.fill_buf().unwrap();
-
-        if buf1.is_empty() && buf2.is_empty() {
+        let n = source.read(&mut expected).unwrap();
+        if n == 0 {
             break;
         }
-
-        assert_eq!(buf1, buf2, "File contents do not match");
-
-        let len1 = buf1.len();
-        let len2 = buf2.len();
-        f1.consume(len1);
-        f2.consume(len2);
+        dest.read_exact(&mut actual[..n]).unwrap();
+        assert_eq!(&expected[..n], &actual[..n], "{}", path2.display());
     }
 }
 
-/// Manages a set of temporary files for a test run.
+/// Source files, deleted with `dir`.
 struct TestFiles {
-    #[allow(dead_code)]
-    dir: TempDir,
+    _dir: TempDir,
     paths: Vec<PathBuf>,
 }
 
@@ -96,18 +82,38 @@ impl TestFiles {
             create_test_file(&path, FILE_SIZE);
             paths.push(path);
         }
-        Self { dir, paths }
+        Self { _dir: dir, paths }
     }
 }
 
-/// Test that sz2 can send files to rz2 using socat virtual serial ports
-///
-/// This test requires `socat` to be installed. It creates virtual serial port pairs
-/// and runs sz2 and rz2 to verify end-to-end file transfer functionality.
+/// Reap all three processes even if an assertion fails.
+struct Process(Child);
+
+impl Process {
+    fn finished(&mut self, name: &str) -> bool {
+        let Some(status) = self.0.try_wait().unwrap() else {
+            return false;
+        };
+        assert!(status.success(), "{name} exited with {status}");
+        true
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if let Err(err) = self.0.kill() {
+            eprintln!("kill child: {err}");
+        }
+        if let Err(err) = self.0.wait() {
+            eprintln!("wait for child: {err}");
+        }
+    }
+}
+
 #[test]
-#[allow(clippy::zombie_processes)]
 fn test_sz2_to_rz2() {
-    if Command::new("socat").arg("-V").output().is_err() {
+    if let Err(err) = Command::new("socat").arg("-V").output() {
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "socat: {err}");
         eprintln!("socat not found, skipping test");
         return;
     }
@@ -126,139 +132,51 @@ fn test_sz2_to_rz2() {
     let pty1 = pty_dir.path().join("pty1");
     let pty2 = pty_dir.path().join("pty2");
 
-    let mut socat_process = Command::new("socat")
-        .arg(format!("pty,link={},raw,echo=0", pty1.display()))
-        .arg(format!("pty,link={},raw,echo=0", pty2.display()))
-        .spawn()
-        .expect("Failed to spawn socat");
-
-    thread::sleep(Duration::from_secs(1));
-
-    let mut retries = 10;
-    while retries > 0 && (!pty1.exists() || !pty2.exists()) {
-        thread::sleep(Duration::from_millis(100));
-        retries -= 1;
+    let mut socat = Process(
+        Command::new("socat")
+            .arg(format!("pty,link={},raw,echo=0", pty1.display()))
+            .arg(format!("pty,link={},raw,echo=0", pty2.display()))
+            .spawn()
+            .expect("spawn socat"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(TEST_TIMEOUT_SECS);
+    while !pty1.exists() || !pty2.exists() {
+        assert!(
+            !socat.finished("socat"),
+            "socat exited before creating PTYs"
+        );
+        assert!(Instant::now() < deadline, "timed out waiting for PTYs");
+        thread::sleep(Duration::from_millis(10));
     }
 
-    if !pty1.exists() || !pty2.exists() {
-        let _ = socat_process.kill();
-        panic!("socat failed to create PTY symlinks");
-    }
-
-    let rz2_dest = dest_dir.path().to_owned();
-    let rz2_pty = pty2.clone();
-
-    let rz2_thread = thread::spawn(move || {
+    let mut rz2 = Process(
         Command::new(env!("CARGO_BIN_EXE_rz2"))
-            .arg(&rz2_dest)
             .arg("-p")
-            .arg(&rz2_pty)
+            .arg(&pty2)
+            .arg(dest_dir.path())
             .spawn()
-            .expect("Failed to spawn rz2")
-    });
-
-    thread::sleep(Duration::from_secs(2));
-
-    let sz2_pty = pty1.clone();
-    let sz2_paths = test_files.paths.clone();
-
-    let sz2_thread = thread::spawn(move || {
+            .expect("spawn rz2"),
+    );
+    let mut sz2 = Process(
         Command::new(env!("CARGO_BIN_EXE_sz2"))
-            .args(&sz2_paths)
             .arg("-p")
-            .arg(&sz2_pty)
+            .arg(&pty1)
+            .args(&test_files.paths)
             .spawn()
-            .expect("Failed to spawn sz2")
-    });
+            .expect("spawn sz2"),
+    );
 
-    let mut rz2_process = rz2_thread.join().unwrap();
-    let mut sz2_process = sz2_thread.join().unwrap();
-
-    let timeout = Duration::from_secs(TEST_TIMEOUT_SECS);
-    let start = std::time::Instant::now();
-
-    let mut sz2_done = false;
-    let mut rz2_done = false;
-    let mut files_transferred = false;
-
-    while start.elapsed() < timeout && (!files_transferred || (!sz2_done || !rz2_done)) {
-        if !files_transferred {
-            let all_files_complete = test_files.paths.iter().all(|path| {
-                let filename = path.file_name().unwrap();
-                let received_path = dest_dir.path().join(filename);
-                if !received_path.exists() {
-                    return false;
-                }
-                let src_size = path.metadata().map(|m| m.len()).unwrap_or(0);
-                let dst_size = received_path.metadata().map(|m| m.len()).unwrap_or(0);
-                src_size == dst_size && src_size > 0
-            });
-
-            if all_files_complete {
-                eprintln!(
-                    "✓ All {} files transferred successfully",
-                    test_files.paths.len()
-                );
-                files_transferred = true;
-                thread::sleep(Duration::from_millis(500));
-            }
-        }
-
-        if !sz2_done {
-            match sz2_process.try_wait() {
-                Ok(Some(status)) => {
-                    if !status.success() {
-                        eprintln!("sz2 exited with status: {}", status);
-                    }
-                    sz2_done = true;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    eprintln!("Error checking sz2: {}", e);
-                    sz2_done = true;
-                }
-            }
-        }
-
-        if !rz2_done {
-            match rz2_process.try_wait() {
-                Ok(Some(status)) => {
-                    if !status.success() {
-                        eprintln!("rz2 exited with status: {}", status);
-                    }
-                    rz2_done = true;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    eprintln!("Error checking rz2: {}", e);
-                    rz2_done = true;
-                }
-            }
-        }
-
-        if files_transferred && start.elapsed() > Duration::from_secs(2) {
-            eprintln!("Files transferred successfully, forcibly terminating processes");
+    loop {
+        let sent = sz2.finished("sz2");
+        let received = rz2.finished("rz2");
+        if sent && received {
             break;
         }
-
-        if !sz2_done || !rz2_done {
-            thread::sleep(Duration::from_millis(100));
-        }
-    }
-
-    if !sz2_done {
-        let _ = sz2_process.kill();
-        let _ = sz2_process.wait();
-    }
-    if !rz2_done {
-        let _ = rz2_process.kill();
-        let _ = rz2_process.wait();
-    }
-    let _ = socat_process.kill();
-    let _ = socat_process.wait();
-
-    if !files_transferred {
-        panic!("Files were not transferred within timeout");
+        assert!(
+            Instant::now() < deadline,
+            "transfer timed out: sz2 exited={sent}, rz2 exited={received}"
+        );
+        thread::sleep(Duration::from_millis(10));
     }
 
     for path in &test_files.paths {
