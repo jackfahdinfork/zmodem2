@@ -14,7 +14,7 @@ anyhow = "1.0"
 argh = "0.1"
 indicatif = "0.17"
 tempfile = "3.10"
-zmodem2 = { path = "..", version = "0.7.3" }
+zmodem2 = { path = "..", version = "0.8.0" }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.29", features = ["term"] }
