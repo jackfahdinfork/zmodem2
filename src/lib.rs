@@ -2,16 +2,21 @@
 // Copyright (c) 2017-2020 Alexey Arbuzov
 // Copyright (c) 2023-2026 Jarkko Sakkinen
 
-//! Transfer files over a byte stream with ZMODEM. [`Sender`] and [`Receiver`]
-//! own fixed-size buffers. The caller supplies transport, storage and timers.
-//! Disable default features for `no_std` builds.
+//! ZMODEM file transfer over a byte stream supplied by the caller.
 //!
-//! # Transfer one file
+//! [`Sender`] and [`Receiver`] are state machines with inline buffers. They do
+//! no I/O and keep no time. Without the default `std` feature, the crate needs
+//! only `core`.
 //!
-//! This example connects two sessions in memory. Each peer retains the bytes
-//! its partner has yet to consume. A real transport can write a prefix and
-//! report its length with `wire_written`. Keep both streams open until
-//! [`Event::SessionCompleted`] confirms the final handshake.
+//! Call `poll` and perform the returned [`Action`] until
+//! [`Event::SessionCompleted`] or [`Event::Aborted`]. On [`Action::Idle`],
+//! pass the next transport input to `submit_wire`, which returns the number
+//! of bytes consumed, and keep the rest for the next call. If the peer stays
+//! silent, call `timeout`.
+//!
+//! # Example
+//!
+//! Transfer a file between a sender and a receiver connected in memory:
 //!
 //! ```
 //! use zmodem2::{Action, Error, Event, FileInfo, Position, Receiver, Sender};
@@ -109,10 +114,8 @@ pub(crate) const ZPAD: u8 = b'*';
 pub(crate) const ZDLE: u8 = 0x18;
 pub(crate) const XON: u8 = 0x11;
 
-/// The cancel sequence sent by `Sender::abort` and `Receiver::abort`:
-/// ten CAN (ZDLE) bytes, which make the other end give up (five in a row
-/// are enough), then ten backspaces to erase them from a terminal that
-/// shows them. The same bytes as lrzsz's `canit()`.
+/// Ten CAN bytes, which cancel the session at the peer, followed by ten
+/// backspaces, which erase them from a terminal. lrzsz sends the same bytes.
 pub(crate) const ABORT_SEQUENCE: [u8; 20] = [
     ZDLE, ZDLE, ZDLE, ZDLE, ZDLE, ZDLE, ZDLE, ZDLE, ZDLE, ZDLE, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
     0x08, 0x08, 0x08, 0x08,

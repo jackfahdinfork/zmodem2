@@ -90,7 +90,7 @@ impl<R: Read, W: Write> Write for MockPort<R, W> {
     }
 }
 
-/// Creates a temporary file with a predictable, patterned content.
+/// Writes `size_bytes` of a repeating 0 to 255 byte pattern to `path`.
 fn create_test_file(path: &Path, size_bytes: usize) {
     let mut file = File::create(path).unwrap();
     let mut buffer = [0u8; 1024];
@@ -106,7 +106,6 @@ fn create_test_file(path: &Path, size_bytes: usize) {
     }
 }
 
-/// Asserts that two files have the same size and content.
 fn assert_files_equal(path1: &Path, path2: &Path) {
     let meta1 = path1.metadata().unwrap();
     let meta2 = path2.metadata().unwrap();
@@ -132,7 +131,7 @@ fn assert_files_equal(path1: &Path, path2: &Path) {
     }
 }
 
-/// Manages a set of temporary files for a test run.
+/// Source files, deleted with `dir`.
 struct TestFiles {
     #[allow(dead_code)]
     dir: TempDir,
@@ -160,7 +159,6 @@ impl TestFiles {
     }
 }
 
-/// Sets the O_NONBLOCK flag on a raw file descriptor.
 fn set_nonblocking(fd: RawFd) {
     let flags = fcntl::fcntl(fd, fcntl::FcntlArg::F_GETFL).unwrap();
     let mut nonblocking_flags = OFlag::from_bits_truncate(flags);
@@ -168,7 +166,7 @@ fn set_nonblocking(fd: RawFd) {
     fcntl::fcntl(fd, fcntl::FcntlArg::F_SETFL(nonblocking_flags)).unwrap();
 }
 
-/// Helper to set up a non-blocking `sz` process.
+/// Spawns `sz` for the source files behind a nonblocking port.
 fn setup_sz(test_files: &TestFiles) -> (Child, MockPort<ChildStdout, ChildStdin>) {
     let mut sz_process = Command::new(env!("ZMODEM_SZ_BIN"))
         .args(&test_files.paths)
@@ -187,7 +185,7 @@ fn setup_sz(test_files: &TestFiles) -> (Child, MockPort<ChildStdout, ChildStdin>
     (sz_process, port)
 }
 
-/// Helper to set up a non-blocking `rz` process.
+/// Spawns `rz` in `dest_dir` behind a nonblocking port.
 fn setup_rz(dest_dir: &TempDir) -> (Child, MockPort<ChildStdout, ChildStdin>) {
     let mut rz_process: Child = Command::new(env!("ZMODEM_RZ_BIN"))
         .stdout(Stdio::piped())
@@ -469,8 +467,8 @@ fn test_batch_to_rz() {
     }
 }
 
-/// Waits up to `limit` for `child` to exit; its status, or `None` if it is
-/// still running.
+/// Returns the exit status of `child`, or `None` if it is still running
+/// after `limit`.
 fn wait_exit(child: &mut Child, limit: Duration) -> Option<std::process::ExitStatus> {
     let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
@@ -482,8 +480,8 @@ fn wait_exit(child: &mut Child, limit: Duration) -> Option<std::process::ExitSta
     None
 }
 
-/// Writes the bytes `poll()` returns until it has none: the cancel
-/// sequence after `abort()`. Returns the event that follows.
+/// Writes the cancel sequence that `poll` returns after `abort`, and returns
+/// the event that follows it.
 fn drain_after_abort<F>(port: &mut MockPort<ChildStdout, ChildStdin>, mut poll: F) -> String
 where
     F: FnMut(&mut dyn FnMut(&[u8]) -> usize) -> Option<String>,

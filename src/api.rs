@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Jarkko Sakkinen
 
-//! Public protocol primitives for the poll/submit API.
+//! Types exchanged between the caller and the state machines.
 
-/// Byte offset in a ZMODEM file transfer.
+/// Byte offset within a file. ZMODEM limits offsets to 32 bits.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Position(u32);
 
@@ -11,7 +11,7 @@ impl Position {
     /// Start of a file.
     pub const ZERO: Self = Self(0);
 
-    /// Creates a file position from a byte offset.
+    /// Creates a position at `offset`.
     #[must_use]
     pub const fn new(offset: u32) -> Self {
         Self(offset)
@@ -44,22 +44,26 @@ impl From<Position> for u32 {
     }
 }
 
-/// File metadata advertised by the sender.
+/// File metadata in a `ZFILE` offer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct FileInfo<'a> {
-    /// Raw file name bytes as sent on the wire.
+    /// Name as sent, without the terminating NUL. A received name can contain
+    /// directory components.
     pub name: &'a [u8],
-    /// File size when known.
+    /// Size in bytes. [`Sender::start_file`](crate::Sender::start_file)
+    /// requires it.
     pub size: Option<Position>,
-    /// Modification time in seconds since the Unix epoch. Zero means unknown.
+    /// Modification time in seconds since the Unix epoch. A received zero
+    /// becomes `None`.
     pub modified: Option<u32>,
-    /// Unix file type and permissions, e.g. `0o100_644` for a regular file.
+    /// Unix file type and permissions, such as `0o100_644`. A received zero
+    /// becomes `None`.
     pub mode: Option<u32>,
 }
 
 impl<'a> FileInfo<'a> {
-    /// Creates file metadata from raw name bytes and an optional size.
+    /// Creates metadata without a modification time or mode.
     #[must_use]
     pub const fn new(name: &'a [u8], size: Option<Position>) -> Self {
         Self {
@@ -70,15 +74,14 @@ impl<'a> FileInfo<'a> {
         }
     }
 
-    /// The same metadata with a modification time (seconds since the Unix
-    /// epoch, UTC).
+    /// Sets the modification time in seconds since the Unix epoch.
     #[must_use]
     pub const fn with_modified(mut self, modified: u32) -> Self {
         self.modified = Some(modified);
         self
     }
 
-    /// The same metadata with a Unix mode.
+    /// Sets the Unix file type and permissions.
     #[must_use]
     pub const fn with_mode(mut self, mode: u32) -> Self {
         self.mode = Some(mode);
@@ -86,42 +89,47 @@ impl<'a> FileInfo<'a> {
     }
 }
 
-/// The next action the caller must perform, returned by
-/// [`Sender::poll`](crate::Sender::poll) and
-/// [`Receiver::poll`](crate::Receiver::poll).
+/// Work for the caller, returned by [`Sender::poll`](crate::Sender::poll)
+/// and [`Receiver::poll`](crate::Receiver::poll).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Action<'a> {
-    /// Write these bytes to the transport, then report progress with
+    /// Write a prefix of the bytes to the transport and pass its length to
     /// `wire_written`.
     WriteWire(&'a [u8]),
-    /// Read at most `max_len` file bytes at `offset` and provide them with
-    /// [`Sender::submit_file`](crate::Sender::submit_file). Senders only.
+    /// Read up to `max_len` bytes of the file at `offset` and pass them to
+    /// [`Sender::submit_file`](crate::Sender::submit_file).
     ReadFile { offset: Position, max_len: usize },
-    /// Persist these received bytes, then report progress with
-    /// [`Receiver::file_written`](crate::Receiver::file_written). Receivers
-    /// only.
+    /// Append a prefix of the bytes to the file and pass its length to
+    /// [`Receiver::file_written`](crate::Receiver::file_written).
     WriteFile(&'a [u8]),
-    /// A protocol event occurred.
+    /// A file or the session changed state.
     Event(Event<'a>),
-    /// No work is pending. Submit more wire input with `submit_wire`, or wait
-    /// for a `timeout`.
+    /// Pass transport input to `submit_wire`, or call `timeout` if the peer
+    /// has been silent too long.
     Idle,
 }
 
-/// Protocol-level event surfaced through [`Action::Event`].
+/// A state change reported through [`Action::Event`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Event<'a> {
-    /// A new incoming file started, with its advertised metadata.
+    /// The receiver got an offer. Unless manual acceptance is enabled with
+    /// [`Receiver::set_manual_file_accept`], it has accepted the file from
+    /// offset zero.
+    ///
+    /// [`Receiver::set_manual_file_accept`]:
+    ///     crate::Receiver::set_manual_file_accept
     FileStarted(FileInfo<'a>),
     /// The file ended. The receiver reports it when all data has arrived, and
     /// the sender when the receiver has acknowledged the end or skipped the
     /// file. Use [`Sender::last_file_skipped`](crate::Sender::last_file_skipped)
     /// to distinguish the two.
     FileCompleted,
-    /// The sender wrote the final `OO` or the receiver consumed it.
+    /// The session ended normally. The sender reports it after `poll` has
+    /// returned the final `OO`.
     SessionCompleted,
-    /// The session was aborted.
+    /// The peer or the caller cancelled the session. The cancel sequence
+    /// queued by `abort` precedes this event.
     Aborted,
 }

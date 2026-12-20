@@ -4,15 +4,14 @@
 use crate::error::Error;
 use crate::header::Encoding;
 
-/// Per-session checksum provider for [`crate::Sender`] and [`crate::Receiver`].
+/// Computes the checksums for a [`Sender`](crate::Sender) or
+/// [`Receiver`](crate::Receiver).
 ///
-/// Override either method to use a CRC peripheral. Each call starts a fresh
-/// checksum over the unescaped `data`, followed by the single `end` byte if
-/// present. Headers have no end byte. Return the final numeric checksum; the
-/// protocol handles byte order and escaping. Both methods default to software.
-///
-/// Pass a provider by value or lend it with `&mut` to reuse it after the
-/// session ends.
+/// Each call covers the unescaped `data` followed by `end`, the terminator of
+/// a subpacket, if present. Return the checksum as a number; the session
+/// encodes it. The default methods compute it in software, so override
+/// either one to use a CRC peripheral. Pass `&mut provider` to keep the
+/// provider after the session.
 ///
 /// ```
 /// use zmodem2::{Crc, Sender, SoftwareCrc};
@@ -36,14 +35,15 @@ use crate::header::Encoding;
 /// # }
 /// ```
 pub trait Crc {
-    /// CRC-16/XMODEM: polynomial 0x1021, initial value 0, no reflection or
-    /// final XOR. The checksum of `b"123456789"` is 0x31C3.
+    /// Returns the CRC-16/XMODEM: polynomial 0x1021, initial value 0, no
+    /// reflection or final XOR. The CRC of `b"123456789"` is 0x31C3.
     fn crc16(&mut self, data: &[u8], end: Option<u8>) -> u16 {
         data.iter().copied().chain(end).fold(0, crc16_update)
     }
 
-    /// CRC-32/ISO-HDLC: reflected polynomial 0xEDB88320, initial value and
-    /// final XOR 0xFFFFFFFF. The checksum of `b"123456789"` is 0xCBF43926.
+    /// Returns the CRC-32/ISO-HDLC: reflected polynomial 0xEDB88320, initial
+    /// value and final XOR 0xFFFFFFFF. The CRC of `b"123456789"` is
+    /// 0xCBF43926.
     fn crc32(&mut self, data: &[u8], end: Option<u8>) -> u32 {
         !data.iter().copied().chain(end).fold(u32::MAX, crc32_update)
     }
@@ -59,13 +59,13 @@ impl<C: Crc + ?Sized> Crc for &mut C {
     }
 }
 
-/// Built-in, heapless checksum provider used by the default constructors.
+/// The default [`Crc`], which computes both checksums bit by bit.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SoftwareCrc;
 
 impl Crc for SoftwareCrc {}
 
-/// A finalized checksum in wire byte order, before escaping.
+/// A checksum in wire byte order, before escaping.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Checksum {
     Crc16([u8; 2]),
@@ -103,7 +103,6 @@ impl Checksum {
     }
 }
 
-/// Performs a single byte update for CRC-16-XMODEM.
 const fn crc16_update(mut crc: u16, byte: u8) -> u16 {
     crc ^= (byte as u16) << 8;
     let mut i = 0;
@@ -118,7 +117,6 @@ const fn crc16_update(mut crc: u16, byte: u8) -> u16 {
     crc
 }
 
-/// Performs a single byte update for CRC-32-ISO-HDLC.
 const fn crc32_update(mut crc: u32, byte: u8) -> u32 {
     crc ^= byte as u32;
     let mut i = 0;

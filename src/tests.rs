@@ -30,7 +30,6 @@ fn read_header(bytes: &[u8]) -> Header {
     parse_first_header(&framed)
 }
 
-/// Drains pending outgoing wire bytes while no event is queued.
 fn drain_wire_sender(sender: &mut Sender) {
     while let Action::WriteWire(bytes) = sender.poll() {
         let n = bytes.len();
@@ -85,8 +84,8 @@ fn test_receive_malformed_header() {
     assert_eq!(receiver.poll(), Action::Idle);
 }
 
-/// Sends the ZFILE of `info` into a receiver and returns the metadata of
-/// its `FileStarted` event.
+/// Passes the `ZFILE` offer of `info` from a sender to a receiver and returns
+/// the name, size, modification time and mode that the receiver reports.
 fn zfile_round_trip(info: FileInfo) -> (Vec<u8>, Option<u32>, Option<u32>, Option<u32>) {
     let mut sender = Sender::new().unwrap();
     drain_wire_sender(&mut sender);
@@ -141,7 +140,7 @@ fn test_zfile_carries_time_and_mode() {
     assert_eq!(modified, Some(1_700_000_000));
     assert_eq!(mode, Some(0o100_644));
 
-    // as lrzsz writes them: octal, a space between each
+    // lrzsz writes the time and mode in octal, separated by spaces.
     let mut sender = Sender::new().unwrap();
     drain_wire_sender(&mut sender);
     sender.start_file(info).unwrap();
@@ -162,7 +161,6 @@ fn test_zfile_carries_time_and_mode() {
 
 #[test]
 fn test_zfile_without_time_and_mode() {
-    // unchanged from before: name and length only
     let (name, size, modified, mode) =
         zfile_round_trip(FileInfo::new(b"plain.bin", Some(Position::new(16))));
     assert_eq!(name, b"plain.bin");
@@ -170,8 +168,7 @@ fn test_zfile_without_time_and_mode() {
     assert_eq!(modified, None);
     assert_eq!(mode, None);
 
-    // a mode without a time: the time goes out as 0 ("unknown"), which
-    // the receiver reports as none, and the mode still arrives
+    // A missing time is sent as zero, which the receiver reports as `None`.
     let info = FileInfo::new(b"moded.bin", Some(Position::new(16))).with_mode(0o100_600);
     let (_, _, modified, mode) = zfile_round_trip(info);
     assert_eq!(modified, None);
@@ -192,7 +189,6 @@ fn test_receive_zfile_with_non_utf8_name() {
     let zrinit = write_header(Header::new(Encoding::ZHEX, Frame::ZRINIT, [0; 4]));
     assert!(sender.submit_wire(&zrinit).unwrap() > 0);
 
-    // Collect the ZFILE frame the sender emits.
     let mut wire = Vec::new();
     while let Action::WriteWire(bytes) = sender.poll() {
         wire.extend_from_slice(bytes);
@@ -287,7 +283,7 @@ fn escaped_zbin32_subpacket(kind: SubpacketType, data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Drives a receiver through a ZFILE frame, leaving it ready to receive data.
+/// Passes a `ZFILE` offer of a 123-byte file to `receiver`.
 fn feed_receiver_zfile(receiver: &mut Receiver) {
     drain_wire_receiver(receiver);
 
@@ -334,8 +330,6 @@ fn test_manual_accept_resumes_from_offset() {
     receiver.set_manual_file_accept(true);
     feed_receiver_zfile(&mut receiver);
 
-    // The decision is pending: no ZRPOS may leave until the caller
-    // accepts, and data-phase calls are rejected.
     assert_eq!(receiver.poll(), Action::Idle);
 
     receiver.accept_file_at(64).unwrap();
@@ -347,7 +341,6 @@ fn test_manual_accept_resumes_from_offset() {
     assert_eq!(header.frame(), Frame::ZRPOS);
     assert_eq!(header.count(), 64);
 
-    // Data arriving at the resumed offset is accepted and surfaced.
     let mut wire = write_header(Header::new(
         Encoding::ZBIN32,
         Frame::ZDATA,
@@ -393,7 +386,6 @@ fn test_manual_accept_can_skip_a_file() {
     receiver.wire_written(n);
     assert_eq!(header.frame(), Frame::ZSKIP);
 
-    // Out of the pending state, further decisions are invalid.
     assert_eq!(receiver.accept_file_at(0), Err(Error::InvalidState));
     assert_eq!(receiver.skip_file(), Err(Error::InvalidState));
 }
@@ -403,8 +395,7 @@ fn test_zsinit_is_acknowledged() {
     let mut receiver = Receiver::new().unwrap();
     drain_wire_receiver(&mut receiver);
 
-    // lrzsz's `sz -e` opens with ZSINIT plus an attn-string subpacket
-    // and blocks until the receiver acknowledges it.
+    // `sz -e` from lrzsz sends ZSINIT and waits for ZACK.
     let mut wire = write_header(Header::new(Encoding::ZBIN32, Frame::ZSINIT, [0; 4]));
     wire.extend(escaped_zbin32_subpacket(SubpacketType::ZCRCW, b"\x00"));
 
@@ -434,12 +425,8 @@ fn test_zsinit_is_acknowledged() {
     feed_receiver_zfile(&mut receiver);
 }
 
-/// Byte-exact ZSINIT opening captured from lrzsz's `sz -b -e` (after
-/// receiving a CANFC32 ZRINIT): a ZHEX header, its CR LF(high-bit) XON
-/// line trailer, then a BINARY CRC16 subpacket with the empty attn
-/// string. The hex encoding maps to CRC16 data and the trailer must be
-/// skipped; both mistakes surfaced as `UnexpectedCrc16` against the real
-/// tool.
+/// ZSINIT captured from `sz -b -e` of lrzsz: a hexadecimal header, CR, LF
+/// with the eighth bit set and XON, then a binary CRC-16 subpacket.
 #[test]
 fn test_zsinit_hex_header_from_lrzsz_is_acknowledged() {
     const LRZSZ_ZSINIT: &[u8] = &[
@@ -530,7 +517,7 @@ fn test_local_abort_sends_cancel_first() {
     let mut expected = [0x18u8; 20];
     expected[10..].fill(0x08);
 
-    // the sender, with its ZRQINIT still unwritten: dropped for the cancel
+    // The cancel sequence replaces the unwritten ZRQINIT.
     let mut sender = Sender::new().unwrap();
     sender.abort();
     match sender.poll() {
@@ -541,7 +528,7 @@ fn test_local_abort_sends_cancel_first() {
     assert_eq!(sender.poll(), Action::Event(Event::Aborted));
     assert_eq!(sender.poll(), Action::Idle);
 
-    // the receiver, written in two parts
+    // Write the receiver's cancel sequence in two parts.
     let mut receiver = Receiver::new().unwrap();
     drain_wire_receiver(&mut receiver);
     receiver.abort().unwrap();
@@ -596,24 +583,18 @@ fn test_start_file_rejects_unknown_size() {
     );
 }
 
-/// Feeds one ZDATA frame at `offset` whose data subpacket is corrupted,
-/// plus a run of mid-window garbage, and returns the count carried by the
-/// ZRPOS the receiver queues in response. Propagates the receiver error
-/// when recovery is refused (retry budget spent).
+/// Passes a ZDATA frame at `offset` with a corrupt subpacket, followed by
+/// bytes that start like a header, and returns the offset of the ZRPOS that
+/// the receiver sends.
 fn feed_corrupt_subpacket(receiver: &mut Receiver, offset: u32) -> Result<u32, Error> {
     let mut bytes = write_header(Header::new(
         Encoding::ZBIN32,
         Frame::ZDATA,
         offset.to_le_bytes(),
     ));
-    // ZCRCG keeps the frame open (streaming), like a fast sender.
     let mut subpacket = escaped_zbin32_subpacket(SubpacketType::ZCRCG, b"corrupt");
-    subpacket[0] ^= 0x01; // flip a payload byte so the CRC mismatches
+    subpacket[0] ^= 0x01;
     bytes.extend(subpacket);
-    // The sender is still emitting the tail of the aborted window when
-    // the receiver reacts. This run includes a byte pattern that would
-    // have fatally tripped the old header scanner: `*` (a legal data
-    // byte) then `ZDLE` then a non-encoding escape byte.
     bytes.extend_from_slice(&[ZPAD, ZDLE, encode_zdle(0x11), b'x', b'y']);
 
     let mut consumed_total = 0;
@@ -648,14 +629,9 @@ fn test_corrupt_subpacket_triggers_zrpos_and_recovers() {
     let mut receiver = Receiver::new().unwrap();
     feed_receiver_zfile(&mut receiver);
 
-    // A corrupt subpacket at offset 0 must not abort: the receiver asks
-    // the sender to rewind to the last good offset and skips the garbage
-    // tail without tripping on it.
     let count = feed_corrupt_subpacket(&mut receiver, 0).unwrap();
     assert_eq!(count, 0, "receiver should rewind to the last good offset");
 
-    // The sender honours the ZRPOS and retransmits cleanly from 0; the
-    // stream is realigned and the good data flows through.
     let mut good = write_header(Header::new(Encoding::ZBIN32, Frame::ZDATA, [0; 4]));
     good.extend(escaped_zbin32_subpacket(SubpacketType::ZCRCE, b"clean"));
     consume_file_chunk(&mut receiver, &good, b"clean");
@@ -666,10 +642,6 @@ fn test_repeated_corruption_eventually_fails() {
     let mut receiver = Receiver::new().unwrap();
     feed_receiver_zfile(&mut receiver);
 
-    // Every retransmission arrives corrupt at the same offset: no forward
-    // progress, so the retry budget is never replenished and the receiver
-    // must give up rather than ZRPOS-loop forever. The loop bound exceeds
-    // the internal retry ceiling; recovery must fail before it is hit.
     let mut result = Ok(0);
     for _ in 0..64 {
         result = feed_corrupt_subpacket(&mut receiver, 0);
@@ -678,7 +650,7 @@ fn test_repeated_corruption_eventually_fails() {
         }
     }
     assert_eq!(result, Err(Error::UnexpectedCrc32));
-    // Re-entering after a fatal CRC error must not consume another CRC byte.
+    // The error persists without consuming input.
     assert_eq!(receiver.submit_wire(&[0]), Err(Error::UnexpectedCrc32));
     assert_eq!(receiver.submit_wire(&[]), Err(Error::UnexpectedCrc32));
 }
@@ -688,12 +660,7 @@ fn test_recovery_budget_replenishes_on_progress() {
     let mut receiver = Receiver::new().unwrap();
     feed_receiver_zfile(&mut receiver);
 
-    // Line noise on a long transfer: errors are spread out, and every
-    // retransmission after a rewind arrives clean. Far more corrupt
-    // subpackets than the retry ceiling must still recover, because the
-    // budget counts a consecutive streak, not a lifetime total. A link
-    // that merely accumulates occasional errors would otherwise fail
-    // once, arbitrarily, after enough good data had gone through.
+    // Only corrupt subpackets in a row count against the retry limit.
     let mut offset = 0u32;
     for _ in 0..(u32::from(MAX_ZRPOS_RETRIES) * 3) {
         let count = feed_corrupt_subpacket(&mut receiver, offset).unwrap();
@@ -719,10 +686,6 @@ fn test_offset_overflow_is_refused() {
     receiver.set_manual_file_accept(true);
     feed_receiver_zfile(&mut receiver);
 
-    // Resume a few bytes short of the 4 GiB position ceiling, then feed a
-    // subpacket long enough to push the running offset past u32::MAX. The
-    // counter must refuse to wrap (which would rewind the transfer to a
-    // low offset) and surface an error instead.
     let near = u32::MAX - 4;
     receiver.accept_file_at(near).unwrap();
     loop {
@@ -776,7 +739,6 @@ fn test_receiver_zcrcq_and_zcrce() {
     first.extend(escaped_zbin32_subpacket(SubpacketType::ZCRCQ, b"abc"));
     consume_file_chunk(&mut receiver, &first, b"abc");
 
-    // ZCRCQ requests an acknowledgement, so a ZACK is queued.
     match receiver.poll() {
         Action::WriteWire(bytes) => {
             assert_ne!(bytes, []);
@@ -789,7 +751,6 @@ fn test_receiver_zcrcq_and_zcrce() {
     let second = escaped_zbin32_subpacket(SubpacketType::ZCRCE, b"def");
     consume_file_chunk(&mut receiver, &second, b"def");
 
-    // ZCRCE ends the frame without an acknowledgement.
     assert_eq!(receiver.poll(), Action::Idle);
 
     let zeof = write_header(Header::new(
@@ -801,8 +762,7 @@ fn test_receiver_zcrcq_and_zcrce() {
     assert_eq!(receiver.poll(), Action::Event(Event::FileCompleted));
 }
 
-/// Feeds a single data subpacket and asserts the receiver yields `expected`
-/// file bytes, then acknowledges them.
+/// Passes `input` to `receiver` until it returns `expected` as file data.
 fn consume_file_chunk(receiver: &mut Receiver, input: &[u8], expected: &[u8]) {
     let mut offset = 0;
     loop {
@@ -833,7 +793,6 @@ fn test_abort_event() {
     drain_wire_sender(&mut sender);
 
     sender.abort();
-    // the cancel sequence first, then the event
     let n = match sender.poll() {
         Action::WriteWire(bytes) => bytes.len(),
         other => panic!("expected the cancel sequence, got {other:?}"),
@@ -844,8 +803,6 @@ fn test_abort_event() {
 
 #[test]
 fn test_zrinit_advertises_configured_flow_control() {
-    // Default construction is unchanged: one-subpacket buffer, no
-    // CANOVIO.
     let mut receiver = Receiver::new().unwrap();
     let header = match receiver.poll() {
         Action::WriteWire(bytes) => parse_first_header(bytes),
@@ -855,8 +812,7 @@ fn test_zrinit_advertises_configured_flow_control() {
     assert_eq!(u16::from_le_bytes([flags[0], flags[1]]), 1024);
     assert_eq!(flags[3] & Zrinit::CANOVIO.bits(), 0);
 
-    // Streaming configuration: zero buffer length plus CANOVIO, the
-    // combination lrzsz's `sz` requires before it streams nonstop.
+    // `sz` from lrzsz streams only with a zero buffer length and CANOVIO.
     let mut receiver = Receiver::with_flow_control(0, true).unwrap();
     let header = match receiver.poll() {
         Action::WriteWire(bytes) => parse_first_header(bytes),
@@ -867,9 +823,9 @@ fn test_zrinit_advertises_configured_flow_control() {
     assert_ne!(flags[3] & Zrinit::CANOVIO.bits(), 0);
 }
 
-/// Runs an upload against a simulated nonstop receiver (zero buffer,
-/// CANOVIO) and returns how many ZCRCW (wait-for-ack) data subpackets
-/// went out (the ZFILE frame is drained before counting starts).
+/// Sends a `file_len`-byte file to a receiver that advertises no buffer
+/// limit and CANOVIO, and returns the number of ZCRCW data subpackets. The
+/// window is set before or after ZRINIT.
 fn count_zcrcw_waits(window: Option<usize>, window_after: Option<usize>, file_len: usize) -> usize {
     let mut sender = Sender::new().unwrap();
     if let Some(window) = window {
@@ -887,8 +843,6 @@ fn count_zcrcw_waits(window: Option<usize>, window_after: Option<usize>, file_le
     flags[3] = (Zrinit::CANFDX | Zrinit::CANFC32 | Zrinit::CANOVIO).bits();
     let zrinit = write_header(Header::new(Encoding::ZHEX, Frame::ZRINIT, flags));
     assert!(sender.submit_wire(&zrinit).unwrap() > 0);
-    // Setting the window after ZRINIT must still change the ack cadence:
-    // the negotiated pacing is recomputed on the fly.
     if let Some(window) = window_after {
         sender.set_streaming_window(window);
     }
@@ -905,8 +859,7 @@ fn count_zcrcw_waits(window: Option<usize>, window_after: Option<usize>, file_le
     loop {
         match sender.poll() {
             Action::WriteWire(bytes) => {
-                // A literal ZDLE in escaped data never precedes 0x6b,
-                // so this exact pair only matches subpacket terminators.
+                // Escaped data never contains ZDLE followed by ZCRCW.
                 zcrcw += bytes
                     .windows(2)
                     .filter(|pair| pair == &[ZDLE, SubpacketType::ZCRCW as u8])
@@ -924,8 +877,7 @@ fn count_zcrcw_waits(window: Option<usize>, window_after: Option<usize>, file_le
                 if sent >= file_len {
                     break;
                 }
-                // Mid-file idle means the machine is waiting out a
-                // ZCRCW; acknowledge it like a receiver would.
+                // The sender waits for ZACK after ZCRCW.
                 let zack = write_header(Header::new(
                     Encoding::ZHEX,
                     Frame::ZACK,
@@ -942,28 +894,20 @@ fn count_zcrcw_waits(window: Option<usize>, window_after: Option<usize>, file_le
 
 #[test]
 fn test_streaming_window_controls_ack_cadence() {
-    // 32 KiB = 32 subpackets. Default window (10): waits at
-    // subpackets 10, 20, 30 and the final one.
+    // The default window of ten waits after subpackets 10, 20, 30 and 32.
     assert_eq!(count_zcrcw_waits(None, None, 32 * 1024), 4);
-    // Nonstop streaming: only the final subpacket waits.
     assert_eq!(count_zcrcw_waits(Some(usize::MAX), None, 32 * 1024), 1);
 }
 
 #[test]
 fn test_streaming_window_applies_after_zrinit() {
-    // Setting the window before the handshake and after it must reach the
-    // same nonstop cadence: the setter recomputes the negotiated pacing
-    // instead of silently no-opping once ZRINIT has been processed.
     assert_eq!(count_zcrcw_waits(Some(usize::MAX), None, 32 * 1024), 1);
     assert_eq!(count_zcrcw_waits(None, Some(usize::MAX), 32 * 1024), 1);
 }
 
-/// Drives a live [`Sender`] and [`Receiver`] against each other over
-/// in-memory wire queues and returns the bytes the receiver persisted.
-///
-/// Panics if the transfer fails to complete within a generous step
-/// budget, so a protocol deadlock (for instance a dropped ZEOF) surfaces
-/// as a test failure rather than an infinite loop.
+/// Transfers `contents` from a [`Sender`] to a [`Receiver`] in memory and
+/// returns the received data. Panics if the session does not complete in
+/// 100000 steps.
 fn run_full_transfer(contents: &[u8]) -> Vec<u8> {
     let mut sender = Sender::new().unwrap();
     let mut receiver = Receiver::new().unwrap();
@@ -973,8 +917,6 @@ fn run_full_transfer(contents: &[u8]) -> Vec<u8> {
             Some(Position::new(u32::try_from(contents.len()).unwrap())),
         ))
         .unwrap();
-    // Single-file transfer: request the closing ZFIN handshake now. The
-    // flag is honored once this file's ZEOF is acknowledged.
     sender.finish().unwrap();
 
     let mut downstream: Vec<u8> = Vec::new();
@@ -1057,34 +999,24 @@ fn run_full_transfer(contents: &[u8]) -> Vec<u8> {
 
 #[test]
 fn test_empty_file_transfer_completes() {
-    // A zero-length file drives the sender to answer ZRPOS(0) with an
-    // immediate ZEOF(0) and no data frame. The receiver, still in
-    // FileBegin, must accept that completion instead of stalling. This is
-    // zmodem2's own sender deadlocking its own receiver before the fix,
-    // no external peer required.
+    // The sender answers ZRPOS with ZEOF and no data.
     assert_eq!(run_full_transfer(b""), b"");
 }
 
 #[test]
 fn test_nonempty_file_transfer_roundtrips() {
-    // Guards the empty-file fix against regressing the ordinary path: a
-    // multi-subpacket file must still arrive byte-for-byte.
     let contents: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
     assert_eq!(run_full_transfer(&contents), contents);
 }
 
 #[test]
 fn test_manual_accept_at_eof_completes() {
-    // The maintainer's example: accepting a file at an offset that already
-    // sits at EOF (the whole file is present locally) leaves the receiver
-    // in FileBegin, and the sender replies with ZEOF and no data frame.
+    // The sender answers ZRPOS at the end of the file with ZEOF and no data.
     let mut receiver = Receiver::new().unwrap();
     receiver.set_manual_file_accept(true);
-    // feed_receiver_zfile announces a 123-byte file.
     feed_receiver_zfile(&mut receiver);
 
     receiver.accept_file_at(123).unwrap();
-    // Drain the ZRPOS(123) the acceptance queued.
     drain_wire_receiver(&mut receiver);
 
     let zeof = write_header(Header::new(
