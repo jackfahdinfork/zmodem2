@@ -54,14 +54,3 @@ impl<const N: usize> Output<N> {
         encode(&mut self.buf).inspect_err(|_| self.buf.clear())
     }
 }
-
-/// Read operations.
-pub(crate) trait Read {
-    /// Reads a single byte from the source. Returns `Ok(None)` if no byte is
-    /// available.
-    ///
-    /// # Errors
-    ///
-    /// Propagates protocol errors from the source.
-    fn read_byte(&mut self) -> Result<Option<u8>, Error>;
-}

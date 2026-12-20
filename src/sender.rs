@@ -16,8 +16,7 @@ use crate::header::{
 use crate::io::Output;
 use crate::session::{FileRequest, SenderEvent, SenderPhase};
 use crate::wire::{
-    HeaderReader, SUBPACKET_MAX_SIZE, SUBPACKET_PER_ACK, SliceReader, SubpacketType, WIRE_BUF_SIZE,
-    write_subpacket,
+    Decoder, SUBPACKET_MAX_SIZE, SUBPACKET_PER_ACK, SubpacketType, WIRE_BUF_SIZE, write_subpacket,
 };
 use core::cmp::min;
 
@@ -30,7 +29,7 @@ pub struct Sender<C = SoftwareCrc> {
     max_subpacket_size: usize,
     max_subpackets_per_ack: usize,
     outgoing: Output<WIRE_BUF_SIZE>,
-    header_reader: HeaderReader,
+    decoder: Decoder,
     pending_event: Option<SenderEvent>,
     pending_finish: bool,
     streaming_window: usize,
@@ -63,7 +62,7 @@ impl<C: Crc> Sender<C> {
             max_subpacket_size: SUBPACKET_MAX_SIZE,
             max_subpackets_per_ack: SUBPACKET_PER_ACK,
             outgoing: Output::new(),
-            header_reader: HeaderReader::new(),
+            decoder: Decoder::new(),
             pending_event: None,
             pending_finish: false,
             streaming_window: SUBPACKET_PER_ACK,
@@ -175,43 +174,39 @@ impl<C: Crc> Sender<C> {
         Ok(())
     }
 
-    /// Consume a prefix of `input`. Retain the suffix and call [`Self::poll`]
-    /// before submitting it. Pending output, events or file requests can
-    /// reduce the consumed count to zero.
+    /// Consumes a prefix of `input` and returns its length. The sender stops
+    /// consuming when it has work for `poll`, so keep the rest of `input` for
+    /// the next [`Action::Idle`].
     ///
     /// # Errors
     ///
-    /// Returns a framing or CRC error for a malformed header, or
-    /// [`Error::MalformedFileSize`] for an offset beyond the offered size.
+    /// - [`Error::MalformedEncoding`], [`Error::MalformedFrame`],
+    ///   [`Error::MalformedHeader`], [`Error::UnexpectedCrc16`] or
+    ///   [`Error::UnexpectedCrc32`] for a corrupt header. The sender queues
+    ///   `ZNAK`.
+    /// - [`Error::MalformedFileSize`] if the receiver requests an offset
+    ///   beyond the end of the file.
     pub fn submit_wire(&mut self, input: &[u8]) -> Result<usize, Error> {
-        let mut reader = SliceReader::new(input);
-
-        loop {
-            if !self.outgoing.pending().is_empty()
-                || self.pending_event.is_some()
-                || matches!(self.state, SenderPhase::Done | SenderPhase::NeedFileData(_))
-            {
-                break;
-            }
-
-            let before = reader.consumed();
-            let header = match self.header_reader.read(&mut reader, &mut self.crc) {
-                Ok(Some(header)) => header,
-                Ok(None) => break,
-                Err(e) => {
-                    self.queue_header(ZNAK_HEADER)?;
-                    return Err(e);
+        let mut rest = input;
+        while self.outgoing.pending().is_empty()
+            && self.pending_event.is_none()
+            && !matches!(self.state, SenderPhase::Done | SenderPhase::NeedFileData(_))
+        {
+            match self.decoder.read_header(&mut rest, &mut self.crc) {
+                Ok(Some(header)) => self.handle_header(header)?,
+                Ok(None) => {
+                    if self.decoder.cancelled() {
+                        self.on_abort();
+                    }
+                    break;
                 }
-            };
-
-            self.handle_header(header)?;
-
-            if reader.consumed() == before || reader.consumed() == input.len() {
-                break;
+                Err(err) => {
+                    self.queue_header(ZNAK_HEADER)?;
+                    return Err(err);
+                }
             }
         }
-
-        Ok(reader.consumed())
+        Ok(input.len() - rest.len())
     }
 
     /// Marks the first `n` bytes of the last [`Action::WriteWire`] as

@@ -2,8 +2,9 @@
 // Copyright (c) 2017-2020 Alexey Arbuzov
 // Copyright (c) 2023-2026 Jarkko Sakkinen
 
-//! Session-level events and internal phase names.
+//! States and pending events of the sender and the receiver.
 
+use crate::header::Encoding;
 use crate::wire::{RxCrc, SubpacketType};
 
 /// A request for file data from the sender.
@@ -35,16 +36,19 @@ pub(crate) enum ReceiverEvent {
     Aborted,
 }
 
-/// Internal state for reading a subpacket byte-by-byte
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Payload {
+    SenderInit,
+    Metadata,
+    Data,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum SubpacketPhase {
-    Idle,
-    /// Consuming the CR LF XON line trailer that separates a hex
-    /// header from its data subpacket.
+    /// Skipping the CR, LF and XON between a hexadecimal header and its
+    /// subpacket.
     SkipTrailer,
     Reading,
-    Escaped,
-    Writing(SubpacketType),
     Crc(SubpacketType, RxCrc),
 }
 
@@ -63,12 +67,21 @@ pub(crate) enum SenderPhase {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ReceiverPhase {
     SessionBegin,
-    SinitReadingData,
     FileBegin,
-    FileReadingMetadata,
     FileAcceptPending,
-    FileReadingSubpacket,
     FileWaitingSubpacket,
-    WaitOverAndOut { first_o: bool },
+    Subpacket {
+        payload: Payload,
+        encoding: Encoding,
+        phase: SubpacketPhase,
+    },
+    Writing {
+        packet: SubpacketType,
+        encoding: Encoding,
+        offset: usize,
+    },
+    WaitOverAndOut {
+        first_o: bool,
+    },
     SessionEnd,
 }

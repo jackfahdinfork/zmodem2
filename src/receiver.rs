@@ -2,31 +2,34 @@
 // Copyright (c) 2017-2020 Alexey Arbuzov
 // Copyright (c) 2023-2026 Jarkko Sakkinen
 
-//! ZMODEM receiver state machine.
+//! Receiving side of a session.
 
+use crate::ABORT_SEQUENCE;
 use crate::api::{Action, Event, FileInfo, Position};
 use crate::buffer::Buffer;
 use crate::crc::{Checksum, Crc, SoftwareCrc};
 use crate::error::Error;
 use crate::file::{parse_file_size, parse_octal};
 use crate::header::{Encoding, Frame, Header, ZACK_HEADER, ZFIN_HEADER, ZNAK_HEADER, ZRPOS_HEADER};
-use crate::io::{Output, Read};
-use crate::session::{ReceiverEvent, ReceiverPhase, SubpacketPhase};
+use crate::io::Output;
+use crate::session::{Payload, ReceiverEvent, ReceiverPhase, SubpacketPhase};
 use crate::wire::{
-    HeaderReader, MAX_HEADER_ESCAPED, RxCrc, SUBPACKET_MAX_SIZE, SliceReader, SubpacketType,
+    Decoder, MAX_HEADER_ESCAPED, RxCrc, SUBPACKET_MAX_SIZE, SubpacketType, WireByte,
 };
-use crate::{ABORT_SEQUENCE, ZDLE, zdle};
-use core::cmp::min;
 
-/// Receive one batch using a single payload buffer for metadata and file data.
+/// Receives a batch of files.
+///
+/// The receiver decodes each subpacket into one
+/// [`SUBPACKET_MAX_SIZE`]-byte buffer and returns it with
+/// [`Action::WriteFile`]. It accepts each offer from offset zero unless
+/// [`Receiver::set_manual_file_accept`] is enabled. After a corrupt data
+/// subpacket, it requests the data again from the end of the last good one,
+/// up to ten times in a row. `C` computes the checksums.
 pub struct Receiver<C = SoftwareCrc> {
     state: ReceiverPhase,
-    count: u32,
+    count: Position,
     buf: Buffer<SUBPACKET_MAX_SIZE>,
-    buf_write_offset: usize,
-    data_encoding: Encoding,
-    header_reader: HeaderReader,
-    subpacket_state: SubpacketPhase,
+    decoder: Decoder,
     crc: C,
     outgoing: Output<MAX_HEADER_ESCAPED>,
     pending_event: Option<ReceiverEvent>,
@@ -36,50 +39,62 @@ pub struct Receiver<C = SoftwareCrc> {
     zrpos_retries: u8,
 }
 
-/// Maximum retransmission requests at one file offset.
+/// Retransmission requests allowed in a row.
 pub(crate) const MAX_ZRPOS_RETRIES: u8 = 10;
 
 impl Receiver {
-    /// Advertise a 1024-byte buffer. The sender waits for an acknowledgement
-    /// after each subpacket, giving the caller time to write it to storage.
+    /// Creates a receiver that uses [`SoftwareCrc`] and advertises a
+    /// [`SUBPACKET_MAX_SIZE`]-byte buffer without `CANOVIO`, so the sender
+    /// waits for an acknowledgement after each subpacket.
     ///
     /// # Errors
     ///
-    /// * [`OutOfMemory`](crate::Error::OutOfMemory) when the outgoing buffer cannot hold the handshake
+    /// Returns [`Error::OutOfMemory`] if `ZRINIT` does not fit in the output
+    /// buffer.
     pub fn new() -> Result<Self, Error> {
         Self::with_crc(SoftwareCrc)
     }
 
-    /// Advertise a receive window of `buffer_len` bytes. Set `overlapped_io`
-    /// when the transport can receive bytes during storage writes. A zero
-    /// window with overlapped I/O allows continuous streaming. Each
-    /// [`Action::WriteFile`] still holds at most [`SUBPACKET_MAX_SIZE`] bytes.
+    /// Creates a receiver that uses [`SoftwareCrc`] and advertises a
+    /// `buffer_len`-byte buffer, where zero means no limit. Set
+    /// `overlapped_io` to advertise `CANOVIO` if the transport buffers input
+    /// while the caller writes to storage.
+    ///
+    /// With `CANOVIO`, the sender sends as many subpackets per acknowledgement
+    /// as fit in `buffer_len`, or as
+    /// [`Sender::set_streaming_window`](crate::Sender::set_streaming_window)
+    /// allows if `buffer_len` is zero. Without it, the sender waits after
+    /// each subpacket. A `buffer_len` below [`SUBPACKET_MAX_SIZE`] also limits
+    /// the subpacket size.
     ///
     /// # Errors
     ///
-    /// * [`OutOfMemory`](crate::Error::OutOfMemory) when the outgoing buffer cannot hold the handshake
+    /// Returns [`Error::OutOfMemory`] if `ZRINIT` does not fit in the output
+    /// buffer.
     pub fn with_flow_control(buffer_len: u16, overlapped_io: bool) -> Result<Self, Error> {
         Self::with_flow_control_and_crc(buffer_len, overlapped_io, SoftwareCrc)
     }
 }
 
 impl<C: Crc> Receiver<C> {
-    /// Like [`Receiver::new`], using `crc` for all headers and subpackets.
+    /// Like [`Receiver::new`], but uses `crc`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::OutOfMemory`] if the handshake does not fit.
+    /// Returns [`Error::OutOfMemory`] if `ZRINIT` does not fit in the output
+    /// buffer.
     pub fn with_crc(crc: C) -> Result<Self, Error> {
         let buffer_len =
             u16::try_from(SUBPACKET_MAX_SIZE).map_err(|_| Error::UnsupportedFeature)?;
         Self::with_flow_control_and_crc(buffer_len, false, crc)
     }
 
-    /// Like [`Receiver::with_flow_control`], using `crc` for all headers and subpackets.
+    /// Like [`Receiver::with_flow_control`], but uses `crc`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::OutOfMemory`] if the handshake does not fit.
+    /// Returns [`Error::OutOfMemory`] if `ZRINIT` does not fit in the output
+    /// buffer.
     pub fn with_flow_control_and_crc(
         buffer_len: u16,
         overlapped_io: bool,
@@ -87,12 +102,9 @@ impl<C: Crc> Receiver<C> {
     ) -> Result<Self, Error> {
         let mut receiver = Self {
             state: ReceiverPhase::SessionBegin,
-            count: 0,
-            buf: Buffer::<SUBPACKET_MAX_SIZE>::new(),
-            buf_write_offset: 0,
-            data_encoding: Encoding::ZBIN,
-            header_reader: HeaderReader::new(),
-            subpacket_state: SubpacketPhase::Idle,
+            count: Position::ZERO,
+            buf: Buffer::new(),
+            decoder: Decoder::new(),
             crc,
             outgoing: Output::new(),
             pending_event: None,
@@ -105,44 +117,40 @@ impl<C: Crc> Receiver<C> {
         Ok(receiver)
     }
 
-    /// Pause on each [`Event::FileStarted`] until [`Self::accept_file_at`]
-    /// or [`Self::skip_file`] supplies a decision. While paused, `poll()`
-    /// returns [`Action::Idle`] and `submit_wire()` consumes zero bytes.
-    /// The default accepts every offer at offset zero.
+    /// If `manual` is set, the receiver stops after each
+    /// [`Event::FileStarted`] until the caller calls
+    /// [`Receiver::accept_file_at`] or [`Receiver::skip_file`]. Until then,
+    /// `poll` returns [`Action::Idle`] and `submit_wire` consumes nothing.
     pub fn set_manual_file_accept(&mut self, manual: bool) {
         self.manual_accept = manual;
     }
 
-    /// Accepts the file announced by the pending [`Event::FileStarted`]
-    /// and asks the sender to start at `offset` (ZRPOS).
-    ///
-    /// Zero requests the whole file; a nonzero offset resumes a
-    /// partial transfer, and the caller is responsible for appending
-    /// the incoming data to its existing `offset` bytes.
+    /// Accepts the pending offer and requests the data from `offset`. To
+    /// resume a partial file, pass the length of the data already stored.
     ///
     /// # Errors
     ///
-    /// * [`InvalidState`](crate::Error::InvalidState) when no file is awaiting acceptance
-    /// * [`Backpressure`](crate::Error::Backpressure) when outgoing bytes are still
-    ///   pending (drain and retry; the acceptance state is unchanged)
+    /// - [`Error::InvalidState`] if no offer is pending.
+    /// - [`Error::Backpressure`] if output is pending. The offer stays
+    ///   pending.
     pub fn accept_file_at(&mut self, offset: u32) -> Result<(), Error> {
         if self.state != ReceiverPhase::FileAcceptPending {
             return Err(Error::InvalidState);
         }
         self.queue_zrpos(offset)?;
-        self.count = offset;
+        self.count = Position::new(offset);
         self.state = ReceiverPhase::FileWaitingSubpacket;
         Ok(())
     }
 
-    /// Declines the file announced by the pending [`Event::FileStarted`]
-    /// (ZSKIP); the sender moves on to its next file or finishes.
+    /// Skips the pending offer. The sender continues with its next file or
+    /// ends the session.
     ///
     /// # Errors
     ///
-    /// * [`InvalidState`](crate::Error::InvalidState) when no file is awaiting acceptance
-    /// * [`Backpressure`](crate::Error::Backpressure) when outgoing bytes are still
-    ///   pending (drain and retry; the acceptance state is unchanged)
+    /// - [`Error::InvalidState`] if no offer is pending.
+    /// - [`Error::Backpressure`] if output is pending. The offer stays
+    ///   pending.
     pub fn skip_file(&mut self) -> Result<(), Error> {
         if self.state != ReceiverPhase::FileAcceptPending {
             return Err(Error::InvalidState);
@@ -152,53 +160,58 @@ impl<C: Crc> Receiver<C> {
         Ok(())
     }
 
-    /// Consume a prefix of `input`. Retain the suffix until [`Self::poll`]
-    /// returns [`Action::Idle`]. A pending file decision blocks input.
-    /// The receiver requests retransmission at the last committed offset
-    /// for up to ten consecutive data CRC failures.
+    /// Consumes a prefix of `input` and returns its length. The receiver stops
+    /// consuming when it has work for `poll`, so keep the rest of `input` for
+    /// the next [`Action::Idle`].
     ///
     /// # Errors
     ///
-    /// Returns a framing or metadata error for malformed input,
-    /// [`Error::OutOfMemory`] for an oversized payload, or a CRC error for
-    /// a corrupt header, metadata packet or exhausted retries.
+    /// - [`Error::MalformedEncoding`], [`Error::MalformedFrame`],
+    ///   [`Error::MalformedHeader`], [`Error::UnexpectedCrc16`] or
+    ///   [`Error::UnexpectedCrc32`] for a corrupt header. The receiver queues
+    ///   `ZNAK`.
+    /// - [`Error::MalformedPacket`] for an unknown subpacket terminator.
+    /// - [`Error::MalformedFileName`] or [`Error::MalformedFileSize`] for an
+    ///   invalid offer.
+    /// - [`Error::UnexpectedCrc16`] or [`Error::UnexpectedCrc32`] for a
+    ///   corrupt offer, or for the eleventh corrupt data subpacket in a row.
+    /// - [`Error::OutOfMemory`] for a subpacket longer than
+    ///   [`SUBPACKET_MAX_SIZE`].
     pub fn submit_wire(&mut self, input: &[u8]) -> Result<usize, Error> {
-        let mut reader = SliceReader::new(input);
-
+        let mut rest = input;
         while !self.blocked() {
-            if let ReceiverPhase::WaitOverAndOut { first_o } = &mut self.state {
-                // The peer still needs the return channel for its final OO.
-                let Some(byte) = reader.read_byte()? else {
-                    break;
-                };
-                let is_o = byte == b'O';
-                if *first_o && is_o {
-                    self.state = ReceiverPhase::SessionEnd;
-                    self.pending_event = Some(ReceiverEvent::SessionComplete);
-                } else {
-                    *first_o = is_o;
+            match self.state {
+                ReceiverPhase::WaitOverAndOut { first_o } => {
+                    let Some(byte) = self.decoder.read_byte(&mut rest) else {
+                        break;
+                    };
+                    let is_o = byte == WireByte::Plain(b'O');
+                    if first_o && is_o {
+                        self.state = ReceiverPhase::SessionEnd;
+                        self.pending_event = Some(ReceiverEvent::SessionComplete);
+                    } else {
+                        self.state = ReceiverPhase::WaitOverAndOut { first_o: is_o };
+                    }
                 }
-            } else if matches!(
-                self.state,
-                ReceiverPhase::FileReadingSubpacket
-                    | ReceiverPhase::FileReadingMetadata
-                    | ReceiverPhase::SinitReadingData
-            ) {
-                if self.process_subpacket(&mut reader)?.is_none() {
-                    break;
+                ReceiverPhase::Subpacket { .. } => {
+                    if self.process_subpacket(&mut rest)?.is_none() {
+                        break;
+                    }
                 }
-            } else {
-                match self.header_reader.read(&mut reader, &mut self.crc) {
+                _ => match self.decoder.read_header(&mut rest, &mut self.crc) {
                     Ok(Some(header)) => self.handle_header(header)?,
                     Ok(None) => break,
                     Err(err) => {
                         self.queue_header(ZNAK_HEADER)?;
                         return Err(err);
                     }
-                }
+                },
             }
         }
-        Ok(reader.consumed())
+        if self.decoder.cancelled() && self.state != ReceiverPhase::SessionEnd {
+            self.on_abort();
+        }
+        Ok(input.len() - rest.len())
     }
 
     /// Marks the first `n` bytes of the last [`Action::WriteWire`] as
@@ -207,33 +220,28 @@ impl<C: Crc> Receiver<C> {
         self.outgoing.consume(n);
     }
 
-    /// Returns pending file data bytes.
-    fn drain_file(&self) -> &[u8] {
-        match self.subpacket_state {
-            SubpacketPhase::Writing(_) => &self.buf[self.buf_write_offset..],
-            _ => &[],
-        }
-    }
-
-    /// Reports that `n` file bytes from the last [`Action::WriteFile`] were
-    /// persisted to storage.
+    /// Marks the first `n` bytes of the last [`Action::WriteFile`] as stored.
+    /// Once the whole subpacket is stored, the receiver acknowledges it if
+    /// the sender asked for an acknowledgement.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::OutOfMemory`] on 32-bit file position overflow or
-    /// [`Error::Backpressure`] if the acknowledgement cannot be queued.
+    /// - [`Error::OutOfMemory`] if the file position overflows 32 bits.
+    /// - [`Error::Backpressure`] if output is pending.
     pub fn file_written(&mut self, n: usize) -> Result<(), Error> {
-        let SubpacketPhase::Writing(packet) = self.subpacket_state else {
+        let ReceiverPhase::Writing {
+            packet,
+            encoding,
+            ref mut offset,
+        } = self.state
+        else {
             return Ok(());
         };
-
-        self.buf_write_offset += min(n, self.drain_file().len());
-
-        if self.buf_write_offset < self.buf.len() {
+        if n < self.buf.len() - *offset {
+            *offset += n;
             return Ok(());
         }
-
-        self.finish_subpacket(packet)
+        self.finish_subpacket(packet, encoding)
     }
 
     /// Resends `ZRINIT` while waiting for an offer, or `ZFIN` while waiting
@@ -263,10 +271,8 @@ impl<C: Crc> Receiver<C> {
     ///
     /// This operation is infallible. The result is kept for compatibility.
     pub fn abort(&mut self) -> Result<(), Error> {
-        self.state = ReceiverPhase::SessionEnd;
-        self.subpacket_state = SubpacketPhase::Idle;
+        self.on_abort();
         self.outgoing.replace(&ABORT_SEQUENCE);
-        self.pending_event = Some(ReceiverEvent::Aborted);
         Ok(())
     }
 
@@ -298,23 +304,26 @@ impl<C: Crc> Receiver<C> {
         if !pending.is_empty() {
             return Action::WriteWire(pending);
         }
-
-        if !self.drain_file().is_empty() {
-            return Action::WriteFile(self.drain_file());
+        if let ReceiverPhase::Writing { offset, .. } = self.state {
+            return Action::WriteFile(&self.buf[offset..]);
         }
-
         Action::Idle
     }
 
-    /// Returns `true` when no further wire input can be consumed until the
-    /// caller drains outgoing bytes, persists file data, or pops events.
+    fn on_abort(&mut self) {
+        self.state = ReceiverPhase::SessionEnd;
+        self.pending_event = Some(ReceiverEvent::Aborted);
+    }
+
+    /// Returns `true` while `poll` has work or an offer awaits a decision.
     fn blocked(&self) -> bool {
         !self.outgoing.pending().is_empty()
             || self.pending_event.is_some()
-            || !self.drain_file().is_empty()
             || matches!(
                 self.state,
-                ReceiverPhase::FileAcceptPending | ReceiverPhase::SessionEnd
+                ReceiverPhase::Writing { .. }
+                    | ReceiverPhase::FileAcceptPending
+                    | ReceiverPhase::SessionEnd
             )
     }
 
@@ -330,17 +339,13 @@ impl<C: Crc> Receiver<C> {
         self.queue_header(ZRPOS_HEADER.with_count(count))
     }
 
-    fn queue_zack(&mut self) -> Result<(), Error> {
-        self.queue_header(ZACK_HEADER.with_count(self.count))
-    }
-
     fn handle_header(&mut self, header: Header) -> Result<(), Error> {
         match header.frame() {
             Frame::ZRQINIT | Frame::ZDATA if self.state == ReceiverPhase::SessionBegin => {
                 self.queue_zrinit()?;
             }
             Frame::ZSINIT if self.state == ReceiverPhase::SessionBegin => {
-                self.begin_subpacket(ReceiverPhase::SinitReadingData, header.encoding());
+                self.begin_subpacket(Payload::SenderInit, header.encoding());
             }
             Frame::ZFILE
                 if matches!(
@@ -348,27 +353,25 @@ impl<C: Crc> Receiver<C> {
                     ReceiverPhase::SessionBegin | ReceiverPhase::FileBegin
                 ) =>
             {
-                self.begin_subpacket(ReceiverPhase::FileReadingMetadata, header.encoding());
+                self.begin_subpacket(Payload::Metadata, header.encoding());
             }
             Frame::ZDATA if self.state == ReceiverPhase::FileWaitingSubpacket => {
-                if header.count() == self.count {
-                    self.begin_subpacket(ReceiverPhase::FileReadingSubpacket, header.encoding());
+                if header.count() == self.count.get() {
+                    self.begin_subpacket(Payload::Data, header.encoding());
                 } else {
-                    self.queue_zrpos(self.count)?;
+                    self.decoder.enter_resync();
+                    self.queue_zrpos(self.count.get())?;
                 }
             }
             Frame::ZEOF if self.state == ReceiverPhase::FileWaitingSubpacket => {
-                if header.count() != self.count {
-                    return self.queue_zrpos(self.count);
+                if header.count() != self.count.get() {
+                    return self.queue_zrpos(self.count.get());
                 }
                 self.queue_zrinit()?;
                 self.state = ReceiverPhase::FileBegin;
                 self.pending_event = Some(ReceiverEvent::FileComplete);
             }
-            Frame::ZABORT | Frame::ZCAN => {
-                self.state = ReceiverPhase::SessionEnd;
-                self.pending_event = Some(ReceiverEvent::Aborted);
-            }
+            Frame::ZABORT | Frame::ZCAN => self.on_abort(),
             Frame::ZFIN
                 if matches!(
                     self.state,
@@ -383,31 +386,18 @@ impl<C: Crc> Receiver<C> {
         Ok(())
     }
 
-    fn begin_subpacket(&mut self, phase: ReceiverPhase, encoding: Encoding) {
-        self.state = phase;
+    fn begin_subpacket(&mut self, payload: Payload, encoding: Encoding) {
         self.buf.clear();
-        self.buf_write_offset = 0;
-        self.data_encoding = encoding;
-        self.subpacket_state = if encoding == Encoding::ZHEX {
-            // Hex headers precede binary CRC-16 payloads with CR LF XON.
+        let phase = if encoding == Encoding::ZHEX {
             SubpacketPhase::SkipTrailer
         } else {
             SubpacketPhase::Reading
         };
-    }
-
-    fn handle_escape(&mut self, byte: u8) -> Result<(), Error> {
-        if let Ok(packet) = SubpacketType::try_from(byte) {
-            let expected =
-                Checksum::compute(&mut self.crc, self.data_encoding, &self.buf, Some(byte));
-            self.subpacket_state = SubpacketPhase::Crc(packet, RxCrc::new(expected));
-        } else {
-            self.buf
-                .push(zdle::UNZDLE_TABLE[byte as usize])
-                .map_err(|_| Error::OutOfMemory)?;
-            self.subpacket_state = SubpacketPhase::Reading;
-        }
-        Ok(())
+        self.state = ReceiverPhase::Subpacket {
+            payload,
+            encoding,
+            phase,
+        };
     }
 
     fn parse_zfile_buf(&self) -> Result<ReceiverEvent, Error> {
@@ -432,106 +422,123 @@ impl<C: Crc> Receiver<C> {
         })
     }
 
-    fn process_subpacket<P>(&mut self, port: &mut P) -> Result<Option<()>, Error>
-    where
-        P: Read + ?Sized,
-    {
-        match self.subpacket_state {
-            SubpacketPhase::Reading | SubpacketPhase::SkipTrailer | SubpacketPhase::Escaped => {
-                let Some(byte) = port.read_byte()? else {
-                    return Ok(None);
-                };
-                match self.subpacket_state {
-                    SubpacketPhase::SkipTrailer
-                        if matches!(byte & 0x7f, 0x0d | 0x0a | 0x11 | 0x13) => {}
-                    SubpacketPhase::Escaped => self.handle_escape(byte)?,
-                    _ if byte == ZDLE => self.subpacket_state = SubpacketPhase::Escaped,
-                    _ => {
-                        self.buf.push(byte).map_err(|_| Error::OutOfMemory)?;
-                        self.subpacket_state = SubpacketPhase::Reading;
+    fn process_subpacket(&mut self, input: &mut &[u8]) -> Result<Option<()>, Error> {
+        let ReceiverPhase::Subpacket {
+            payload,
+            encoding,
+            ref mut phase,
+        } = self.state
+        else {
+            return Err(Error::InvalidState);
+        };
+        loop {
+            match phase {
+                SubpacketPhase::Reading | SubpacketPhase::SkipTrailer => {
+                    let Some(byte) = self.decoder.read_byte(input) else {
+                        return Ok(None);
+                    };
+                    match byte {
+                        WireByte::Plain(b)
+                            if *phase == SubpacketPhase::SkipTrailer
+                                && matches!(b & 0x7f, 0x0d | 0x0a | 0x11 | 0x13) =>
+                        {
+                            continue;
+                        }
+                        WireByte::Escaped(b) => {
+                            if let Ok(packet) = SubpacketType::try_from(b) {
+                                let checksum =
+                                    Checksum::compute(&mut self.crc, encoding, &self.buf, Some(b));
+                                *phase = SubpacketPhase::Crc(packet, RxCrc::new(checksum));
+                                continue;
+                            }
+                        }
+                        WireByte::Plain(_) => {}
                     }
+                    self.buf.push(byte.decoded())?;
+                    *phase = SubpacketPhase::Reading;
                 }
-                Ok(Some(()))
+                SubpacketPhase::Crc(packet, trailer) => {
+                    let packet = *packet;
+                    match trailer.read_and_verify(&mut self.decoder, input) {
+                        Ok(Some(())) => self.accept_subpacket(payload, encoding, packet)?,
+                        Ok(None) => return Ok(None),
+                        Err(err) if payload == Payload::Data => {
+                            return self.recover_corrupt_subpacket(err);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                    return Ok(Some(()));
+                }
             }
-            SubpacketPhase::Crc(packet, ref mut trailer) => {
-                match trailer.read_and_verify(port) {
-                    Ok(Some(())) => {}
-                    Ok(None) => return Ok(None),
-                    // Only file data has an offset to request again.
-                    Err(e @ (Error::UnexpectedCrc16 | Error::UnexpectedCrc32))
-                        if self.state == ReceiverPhase::FileReadingSubpacket =>
-                    {
-                        return self.recover_corrupt_subpacket(e);
-                    }
-                    Err(e) => return Err(e),
-                }
-
-                if self.state == ReceiverPhase::FileReadingMetadata {
-                    // Keep the name in the payload buffer until poll consumes the event.
-                    let offer = self.parse_zfile_buf()?;
-                    self.count = 0;
-                    self.state = ReceiverPhase::FileAcceptPending;
-                    if !self.manual_accept {
-                        self.accept_file_at(0)?;
-                    }
-                    self.subpacket_state = SubpacketPhase::Idle;
-                    self.pending_event = Some(offer);
-                } else if self.state == ReceiverPhase::SinitReadingData {
-                    self.buf.clear();
-
-                    self.queue_header(ZACK_HEADER)?;
-
-                    self.state = ReceiverPhase::SessionBegin;
-                    self.subpacket_state = SubpacketPhase::Idle;
-                } else {
-                    self.subpacket_state = SubpacketPhase::Writing(packet);
-                    self.buf_write_offset = 0;
-                    if self.buf.is_empty() {
-                        self.finish_subpacket(packet)?;
-                    }
-                }
-                Ok(Some(()))
-            }
-            SubpacketPhase::Writing(_) => Ok(None),
-            SubpacketPhase::Idle => Err(Error::InvalidState),
         }
     }
 
-    fn finish_subpacket(&mut self, packet: SubpacketType) -> Result<(), Error> {
-        let len = u32::try_from(self.buf.len()).map_err(|_| Error::OutOfMemory)?;
-        self.count = self.count.checked_add(len).ok_or(Error::OutOfMemory)?;
-        self.buf.clear();
-        self.buf_write_offset = 0;
-        if len != 0 {
-            self.zrpos_retries = 0;
-        }
-        if matches!(packet, SubpacketType::ZCRCW | SubpacketType::ZCRCQ) {
-            self.queue_zack()?;
-        }
-        match packet {
-            SubpacketType::ZCRCQ | SubpacketType::ZCRCG => {
-                self.subpacket_state = SubpacketPhase::Reading;
+    fn accept_subpacket(
+        &mut self,
+        payload: Payload,
+        encoding: Encoding,
+        packet: SubpacketType,
+    ) -> Result<(), Error> {
+        match payload {
+            Payload::Metadata => {
+                // The event borrows the name from the payload buffer.
+                let offer = self.parse_zfile_buf()?;
+                self.count = Position::ZERO;
+                self.zrpos_retries = 0;
+                self.state = ReceiverPhase::FileAcceptPending;
+                if !self.manual_accept {
+                    self.accept_file_at(0)?;
+                }
+                self.pending_event = Some(offer);
             }
-            SubpacketType::ZCRCW | SubpacketType::ZCRCE => {
-                self.state = ReceiverPhase::FileWaitingSubpacket;
-                self.subpacket_state = SubpacketPhase::Idle;
+            Payload::SenderInit => {
+                self.queue_header(ZACK_HEADER)?;
+                self.state = ReceiverPhase::SessionBegin;
+            }
+            Payload::Data if self.buf.is_empty() => self.finish_subpacket(packet, encoding)?,
+            Payload::Data => {
+                self.state = ReceiverPhase::Writing {
+                    packet,
+                    encoding,
+                    offset: 0,
+                };
             }
         }
         Ok(())
     }
 
-    /// Request the last committed offset and discard the old streaming window.
+    fn finish_subpacket(&mut self, packet: SubpacketType, encoding: Encoding) -> Result<(), Error> {
+        let next = self.count.advance(self.buf.len())?;
+        if matches!(packet, SubpacketType::ZCRCW | SubpacketType::ZCRCQ) {
+            self.queue_header(ZACK_HEADER.with_count(next.get()))?;
+        }
+        if next != self.count {
+            self.zrpos_retries = 0;
+        }
+        self.count = next;
+        self.buf.clear();
+        self.state = match packet {
+            SubpacketType::ZCRCQ | SubpacketType::ZCRCG => ReceiverPhase::Subpacket {
+                payload: Payload::Data,
+                encoding,
+                phase: SubpacketPhase::Reading,
+            },
+            SubpacketType::ZCRCW | SubpacketType::ZCRCE => ReceiverPhase::FileWaitingSubpacket,
+        };
+        Ok(())
+    }
+
+    /// Discards the subpacket, requests the data again from the end of the
+    /// last good one, and skips input until the next valid header.
     fn recover_corrupt_subpacket(&mut self, err: Error) -> Result<Option<()>, Error> {
         self.zrpos_retries = self.zrpos_retries.saturating_add(1);
         if self.zrpos_retries > MAX_ZRPOS_RETRIES {
             return Err(err);
         }
         self.buf.clear();
-        self.buf_write_offset = 0;
-        self.queue_zrpos(self.count)?;
+        self.queue_zrpos(self.count.get())?;
         self.state = ReceiverPhase::FileWaitingSubpacket;
-        self.subpacket_state = SubpacketPhase::Idle;
-        self.header_reader.enter_resync();
+        self.decoder.enter_resync();
         Ok(Some(()))
     }
 }

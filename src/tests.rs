@@ -2,8 +2,7 @@
 // Copyright (c) 2017-2020 Alexey Arbuzov
 // Copyright (c) 2023-2026 Jarkko Sakkinen
 
-//! Protocol-level unit tests exercising crate-internal framing and the
-//! public poll/submit API.
+//! Tests of the codec and of the state machines against hand-built frames.
 
 extern crate alloc;
 
@@ -12,7 +11,7 @@ use alloc::{vec, vec::Vec};
 use crate::buffer::Buffer;
 use crate::header::{Encoding, Frame, Header, Zrinit};
 use crate::receiver::MAX_ZRPOS_RETRIES;
-use crate::wire::{HeaderReader, SliceReader, SubpacketType};
+use crate::wire::{Decoder, SubpacketType};
 use crate::{Action, Error, Event, FileInfo, Position, Receiver, Sender, SoftwareCrc, ZDLE, ZPAD};
 use rstest::rstest;
 
@@ -22,19 +21,13 @@ fn write_header(header: Header) -> Vec<u8> {
     buf.to_vec()
 }
 
-/// Parses a header through the production [`HeaderReader`], prepending the
-/// `ZPAD ZDLE` framing the reader seeks for.
+/// Decodes `bytes` after prepending `ZPAD ZDLE`.
 fn read_header(bytes: &[u8]) -> Header {
     let mut framed = Vec::with_capacity(bytes.len() + 2);
     framed.push(ZPAD);
     framed.push(ZDLE);
     framed.extend_from_slice(bytes);
-    let mut reader = SliceReader::new(&framed);
-    let mut header_reader = HeaderReader::new();
-    header_reader
-        .read(&mut reader, &mut SoftwareCrc)
-        .expect("invalid test header")
-        .expect("incomplete test header")
+    parse_first_header(&framed)
 }
 
 /// Drains pending outgoing wire bytes while no event is queued.
@@ -327,13 +320,10 @@ fn feed_receiver_zfile(receiver: &mut Receiver) {
     drain_wire_receiver(receiver);
 }
 
-/// Parses the first header out of raw outgoing wire bytes (which carry
-/// their own `ZPAD`/`ZDLE` framing, unlike [`read_header`]'s input).
+/// Decodes the first header in output that includes `ZPAD ZDLE`.
 fn parse_first_header(bytes: &[u8]) -> Header {
-    let mut reader = SliceReader::new(bytes);
-    let mut header_reader = HeaderReader::new();
-    header_reader
-        .read(&mut reader, &mut SoftwareCrc)
+    Decoder::new()
+        .read_header(&mut &bytes[..], &mut SoftwareCrc)
         .expect("invalid outgoing header")
         .expect("no complete header in outgoing bytes")
 }

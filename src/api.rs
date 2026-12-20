@@ -22,6 +22,14 @@ impl Position {
     pub const fn get(self) -> u32 {
         self.0
     }
+
+    pub(crate) fn advance(self, len: usize) -> Result<Self, crate::Error> {
+        let len = u32::try_from(len).map_err(|_| crate::Error::OutOfMemory)?;
+        self.0
+            .checked_add(len)
+            .map(Self)
+            .ok_or(crate::Error::OutOfMemory)
+    }
 }
 
 impl From<u32> for Position {

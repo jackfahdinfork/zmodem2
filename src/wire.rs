@@ -10,20 +10,24 @@ use crate::error::Error;
 use crate::header::{
     Encoding, Frame, HEADER_PAYLOAD_SIZE, HEADER_SIZE, Header, write_slice_escaped,
 };
-use crate::io::Read;
 use crate::zdle;
 use crate::{ZDLE, ZPAD};
 
-/// Maximum payload in bytes for one file read or write request.
+/// Maximum length of a subpacket, and of the data in one [`Action::ReadFile`]
+/// or [`Action::WriteFile`].
+///
+/// [`Action::ReadFile`]: crate::Action::ReadFile
+/// [`Action::WriteFile`]: crate::Action::WriteFile
 pub const SUBPACKET_MAX_SIZE: usize = 1024;
 pub(crate) const SUBPACKET_PER_ACK: usize = 10;
-// Four framing bytes and up to nine doubled bytes, or 14 hex digits
-// followed by CR, LF and XON. Also accommodates the 20-byte cancel sequence.
+// Four framing bytes and nine escaped bytes, or 14 hexadecimal digits with
+// CR, LF and XON. The 20-byte cancel sequence also fits.
 pub(crate) const MAX_HEADER_ESCAPED: usize = 4 + 2 * (HEADER_PAYLOAD_SIZE + 4);
 pub(crate) const MAX_SUBPACKET_ESCAPED: usize = SUBPACKET_MAX_SIZE * 2 + 2 + 8;
 pub(crate) const WIRE_BUF_SIZE: usize = MAX_HEADER_ESCAPED + MAX_SUBPACKET_ESCAPED;
 
-/// The ZMODEM protocol subpacket type.
+/// Subpacket terminator, which selects whether the frame continues and
+/// whether the receiver acknowledges.
 #[repr(u8)]
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -48,194 +52,105 @@ impl TryFrom<u8> for SubpacketType {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum ZpadState {
-    Idle,
-    Zpad,
-    ZpadZpad,
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum WireByte {
+    Plain(u8),
+    Escaped(u8),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum HeaderReadState {
-    SeekingZpad,
-    ReadingEncoding,
-    ReadingData,
+impl WireByte {
+    pub(crate) fn decoded(self) -> u8 {
+        match self {
+            Self::Plain(byte) => byte,
+            Self::Escaped(byte) => zdle::UNZDLE_TABLE[usize::from(byte)],
+        }
+    }
 }
 
-/// Incremental reader for ZMODEM headers.
-pub(crate) struct HeaderReader {
-    state: HeaderReadState,
-    zpad_state: ZpadState,
+#[derive(Clone, Copy)]
+enum HeaderState {
+    Seeking,
+    Padded,
+    Data(Encoding),
+}
+
+/// The same escape sequence can straddle two calls to `submit_wire`.
+pub(crate) struct Decoder {
+    state: HeaderState,
     buf: Buffer<HEADER_SIZE>,
-    encoding: Option<Encoding>,
-    expected_len: usize,
-    escape_pending: bool,
+    can_run: u8,
     resyncing: bool,
 }
 
-impl HeaderReader {
+impl Decoder {
     pub(crate) const fn new() -> Self {
         Self {
-            state: HeaderReadState::SeekingZpad,
-            zpad_state: ZpadState::Idle,
-            buf: Buffer::<HEADER_SIZE>::new(),
-            encoding: None,
-            expected_len: 0,
-            escape_pending: false,
+            state: HeaderState::Seeking,
+            buf: Buffer::new(),
+            can_run: 0,
             resyncing: false,
         }
     }
 
-    /// Enter resynchronisation mode: malformed framing is treated as
-    /// garbage to skip past rather than a fatal error, until the next
-    /// well-formed header is decoded. The receiver arms this after a
-    /// corrupt data subpacket, when the sender is still transmitting the
-    /// tail of the aborted window (arbitrary bytes, some of which look
-    /// like a header start) before it honours the ZRPOS and rewinds.
+    /// Five consecutive CAN bytes cancel the session (ZMODEM section 8.4).
+    pub(crate) fn cancelled(&self) -> bool {
+        self.can_run == 5
+    }
+
+    pub(crate) fn read_byte(&mut self, input: &mut &[u8]) -> Option<WireByte> {
+        while !self.cancelled() {
+            let (&byte, rest) = input.split_first()?;
+            *input = rest;
+            if byte == ZDLE {
+                self.can_run += 1;
+            } else if self.can_run == 0 {
+                return Some(WireByte::Plain(byte));
+            } else {
+                self.can_run = 0;
+                return Some(WireByte::Escaped(byte));
+            }
+        }
+        None
+    }
+
+    /// Data still in flight after `ZRPOS` can look like a header.
     pub(crate) fn enter_resync(&mut self) {
         self.resyncing = true;
     }
 
-    /// Resets the framing scan without leaving resync mode (so a garbage
-    /// byte that faked a header start does not clear the tolerance).
-    fn reset(&mut self) {
-        self.state = HeaderReadState::SeekingZpad;
-        self.zpad_state = ZpadState::Idle;
-        self.encoding = None;
-        self.expected_len = 0;
-        self.escape_pending = false;
-        self.buf.clear();
-    }
-
-    fn advance_zpad_state(&mut self, byte: u8) -> bool {
-        match self.zpad_state {
-            ZpadState::Idle => {
-                if byte == ZPAD {
-                    self.zpad_state = ZpadState::Zpad;
-                }
-            }
-            ZpadState::Zpad | ZpadState::ZpadZpad => {
-                if byte == ZDLE {
-                    self.zpad_state = ZpadState::Idle;
-                    return true;
-                }
-                if byte == ZPAD {
-                    self.zpad_state = ZpadState::ZpadZpad;
-                } else {
-                    self.zpad_state = ZpadState::Idle;
-                }
-            }
-        }
-        false
-    }
-
-    pub(crate) fn read<P>(
+    pub(crate) fn read_header(
         &mut self,
-        port: &mut P,
+        input: &mut &[u8],
         crc: &mut impl Crc,
-    ) -> Result<Option<Header>, Error>
-    where
-        P: Read + ?Sized,
-    {
-        loop {
-            match self.state {
-                HeaderReadState::SeekingZpad => {
-                    let Some(byte) = port.read_byte()? else {
-                        return Ok(None);
-                    };
-                    if self.advance_zpad_state(byte) {
-                        self.state = HeaderReadState::ReadingEncoding;
-                    }
-                }
-                HeaderReadState::ReadingEncoding => {
-                    let Some(byte) = port.read_byte()? else {
-                        return Ok(None);
-                    };
-                    let encoding = match Encoding::try_from(byte) {
-                        Ok(encoding) => encoding,
-                        Err(e) => {
-                            self.reset();
-                            // A `ZPAD ZDLE` in mid-window garbage is not
-                            // a real header: keep scanning instead of
-                            // aborting the transfer.
-                            if self.resyncing {
-                                continue;
-                            }
-                            return Err(e);
-                        }
-                    };
-                    self.expected_len = Header::read_size(encoding);
-                    self.encoding = Some(encoding);
-                    self.escape_pending = false;
-                    self.buf.clear();
-                    self.state = HeaderReadState::ReadingData;
-                }
-                HeaderReadState::ReadingData => {
-                    while self.buf.len() < self.expected_len {
-                        let Some(byte) =
-                            read_byte_unescaped_stateful(port, &mut self.escape_pending)?
-                        else {
-                            return Ok(None);
-                        };
-                        self.buf.push(byte).map_err(|_| Error::OutOfMemory)?;
-                    }
-
-                    let Some(encoding) = self.encoding else {
-                        self.reset();
-                        if self.resyncing {
+    ) -> Result<Option<Header>, Error> {
+        while let Some(byte) = self.read_byte(input) {
+            match (self.state, byte) {
+                (HeaderState::Data(encoding), _) => {
+                    self.buf.push(byte.decoded())?;
+                    if self.buf.len() == Header::read_size(encoding) {
+                        let result = decode_header(encoding, &self.buf, crc);
+                        self.buf.clear();
+                        self.state = HeaderState::Seeking;
+                        if self.resyncing && result.is_err() {
                             continue;
                         }
-                        return Err(Error::MalformedHeader);
-                    };
-
-                    let header = match decode_header(encoding, &self.buf, crc) {
-                        Ok(header) => header,
-                        Err(e) => {
-                            self.reset();
-                            // Garbage that passed the encoding byte by
-                            // chance still fails the header CRC; during
-                            // resync that is one more byte to skip, not a
-                            // fatal error.
-                            if self.resyncing {
-                                continue;
-                            }
-                            return Err(e);
-                        }
-                    };
-                    // A well-formed header ends the resync: the stream is
-                    // realigned, fatal-on-garbage semantics resume.
-                    self.resyncing = false;
-                    self.reset();
-                    return Ok(Some(header));
+                        self.resyncing = false;
+                        return result.map(Some);
+                    }
                 }
+                (_, WireByte::Plain(ZPAD)) => self.state = HeaderState::Padded,
+                (HeaderState::Padded, WireByte::Escaped(code)) => {
+                    self.state = HeaderState::Seeking;
+                    match Encoding::try_from(code) {
+                        Ok(encoding) => self.state = HeaderState::Data(encoding),
+                        Err(_) if self.resyncing => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                _ => self.state = HeaderState::Seeking,
             }
         }
-    }
-}
-
-pub(crate) struct SliceReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> SliceReader<'a> {
-    pub(crate) const fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    pub(crate) const fn consumed(&self) -> usize {
-        self.pos
-    }
-}
-
-impl Read for SliceReader<'_> {
-    fn read_byte(&mut self) -> Result<Option<u8>, Error> {
-        if let Some(byte) = self.buf.get(self.pos) {
-            self.pos += 1;
-            Ok(Some(*byte))
-        } else {
-            Ok(None)
-        }
+        Ok(None)
     }
 }
 
@@ -244,7 +159,6 @@ pub(crate) struct RxCrc {
     expected: Checksum,
     buf: [u8; 4],
     bytes_read: u8,
-    escape_pending: bool,
 }
 
 impl RxCrc {
@@ -253,88 +167,44 @@ impl RxCrc {
             expected,
             buf: [0; 4],
             bytes_read: 0,
-            escape_pending: false,
         }
     }
 
-    pub(crate) fn read_and_verify<P: Read + ?Sized>(
+    pub(crate) fn read_and_verify(
         &mut self,
-        port: &mut P,
+        decoder: &mut Decoder,
+        input: &mut &[u8],
     ) -> Result<Option<()>, Error> {
-        let crc_len = self.expected.as_bytes().len();
-        while usize::from(self.bytes_read) < crc_len {
-            let Some(byte) = read_byte_unescaped_stateful(port, &mut self.escape_pending)? else {
+        let len = self.expected.as_bytes().len();
+        while usize::from(self.bytes_read) < len {
+            let Some(byte) = decoder.read_byte(input) else {
                 return Ok(None);
             };
-            self.buf[self.bytes_read as usize] = byte;
+            self.buf[usize::from(self.bytes_read)] = byte.decoded();
             self.bytes_read += 1;
         }
-
-        self.expected.verify(&self.buf[..crc_len])?;
+        self.expected.verify(&self.buf[..len])?;
         Ok(Some(()))
     }
 }
 
-pub(crate) fn read_byte_unescaped_stateful<P>(
-    port: &mut P,
-    pending: &mut bool,
-) -> Result<Option<u8>, Error>
-where
-    P: Read + ?Sized,
-{
-    if *pending {
-        let Some(b) = port.read_byte()? else {
-            return Ok(None);
-        };
-        *pending = false;
-        return Ok(Some(zdle::UNZDLE_TABLE[b as usize]));
-    }
-
-    let Some(b) = port.read_byte()? else {
-        return Ok(None);
-    };
-    if b == ZDLE {
-        let Some(next) = port.read_byte()? else {
-            *pending = true;
-            return Ok(None);
-        };
-        return Ok(Some(zdle::UNZDLE_TABLE[next as usize]));
-    }
-
-    Ok(Some(b))
-}
-
-pub(crate) fn decode_header(
-    encoding: Encoding,
-    data: &[u8],
-    crc: &mut impl Crc,
-) -> Result<Header, Error> {
-    let mut out: Buffer<HEADER_SIZE> = Buffer::new();
-    if encoding == Encoding::ZHEX {
-        if data.len() % 2 != 0 {
-            return Err(Error::MalformedHeader);
-        }
-        let mut out_bytes = [0u8; HEADER_SIZE / 2];
-        let out_len = data.len() / 2;
-        let out_buf = out_bytes.get_mut(..out_len).ok_or(Error::UnexpectedEof)?;
-        hex::decode_to_slice(data, out_buf).map_err(|_| Error::MalformedHeader)?;
-        out.extend_from_slice(out_buf)
-            .map_err(|_| Error::OutOfMemory)?;
-    } else {
-        out.extend_from_slice(data)
-            .map_err(|_| Error::OutOfMemory)?;
-    }
-
-    let crc_len = if encoding == Encoding::ZBIN32 { 4 } else { 2 };
-    if out.len() < HEADER_PAYLOAD_SIZE + crc_len {
+fn decode_header(encoding: Encoding, data: &[u8], crc: &mut impl Crc) -> Result<Header, Error> {
+    if data.len() != Header::read_size(encoding) {
         return Err(Error::MalformedHeader);
     }
-    let (payload, crc_bytes) = out.split_at(HEADER_PAYLOAD_SIZE);
+    let mut decoded = [0; HEADER_SIZE / 2];
+    let bytes = if encoding == Encoding::ZHEX {
+        hex::decode_to_slice(data, &mut decoded).map_err(|_| Error::MalformedHeader)?;
+        &decoded[..]
+    } else {
+        data
+    };
+    let (payload, crc_bytes) = bytes.split_at(HEADER_PAYLOAD_SIZE);
     Checksum::compute(crc, encoding, payload, None).verify(crc_bytes)?;
-
     let frame = Frame::try_from(payload[0])?;
-    let mut flags = [0u8; 4];
-    flags.copy_from_slice(&payload[1..=4]);
+    let flags = payload[1..]
+        .try_into()
+        .map_err(|_| Error::MalformedHeader)?;
     Ok(Header::new(encoding, frame, flags))
 }
 
