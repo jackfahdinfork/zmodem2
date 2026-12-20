@@ -7,15 +7,41 @@ MANDIR ?= $(PREFIX)/share/man
 INSTALL ?= install
 CARGO ?= cargo
 CARGO_TARGET_DIR ?= target
-export CARGO CARGO_TARGET_DIR
+export CARGO CI_WINDOWS CARGO_TARGET_DIR
 
-.PHONY: all help install uninstall clean
+.PHONY: all help check test ci clippy format docs update install uninstall clean
 
 all: ## Build both crates
 	$(CARGO) build --workspace --locked
 
 help: ## List targets
 	@awk -F ':[^#]*## ?' '/^[a-z_-]+:[^#]*##/{printf "  make %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+
+check: ## Check all targets and the no_std library
+	$(CARGO) check --workspace --locked --all-targets
+	$(CARGO) check --locked -p zmodem2 --no-default-features --lib
+
+clippy: ## Lint the workspace with and without std
+	$(CARGO) clippy --locked --workspace --all-targets -- -D warnings
+	$(CARGO) clippy --locked -p zmodem2 --no-default-features --lib -- -D warnings
+
+format: ## Format Rust sources
+	$(CARGO) fmt --all
+
+test: ## Run workspace tests and repeat library tests without std
+	$(CARGO) test --workspace --locked --lib --bins --tests
+	$(CARGO) test --locked -p zmodem2 --no-default-features --lib
+
+docs: ## Build Rust documentation and run examples
+	RUSTDOCFLAGS="$$RUSTDOCFLAGS -D warnings" $(CARGO) doc --locked --workspace --no-deps
+	$(CARGO) test --workspace --locked --doc
+	$(CARGO) test --locked -p zmodem2 --no-default-features --doc
+
+ci: ## Run CI locally
+	./scripts/ci.sh
+
+update: ## Update Cargo.lock
+	$(CARGO) update
 
 install: ## Install rz2, sz2 and their manuals
 	$(CARGO) build --locked --release -p lrzsz2 --bins
