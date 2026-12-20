@@ -14,18 +14,18 @@ use std::path::Path;
 use zmodem2::{Action, Event, FileInfo, Position, SUBPACKET_MAX_SIZE, Sender};
 
 #[derive(FromArgs)]
-/// Send files using ZMODEM.
+/// Send files over ZMODEM.
 struct Arguments {
     /// serial device or COM port [default: stdin/stdout]
     #[argh(option, short = 'p')]
     port: Option<String>,
-    /// disable progress bars
+    /// do not show progress bars
     #[argh(switch)]
     no_progress: bool,
-    /// print version information and exit
+    /// print the version and exit
     #[argh(switch)]
     version: bool,
-    /// files to send in order
+    /// files to send
     #[argh(positional)]
     paths: Vec<String>,
 }

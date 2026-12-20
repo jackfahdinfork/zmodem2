@@ -1,0 +1,104 @@
+.\" SPDX-License-Identifier: GPL-3.0-or-later
+.\" Copyright (c) 2026 Jarkko Sakkinen
+.TH SZ2 1 "2026-12-20" "lrzsz2 0.7.3" "User Commands"
+.SH NAME
+sz2 \- send files over ZMODEM
+.SH SYNOPSIS
+.SY sz2
+.OP \-p port
+.OP \-\-no\-progress
+.I file
+.RI [ file ...]
+.YS
+.SY sz2
+.B \-\-help
+.YS
+.SY sz2
+.B \-\-version
+.YS
+.SH DESCRIPTION
+.B sz2
+sends each
+.I file
+in order to a ZMODEM receiver such as
+.BR rz2 (1)
+or
+.BR rz (1),
+offering the last component of its path and its size.
+Each
+.I file
+must be a regular file of at most 4294967295 bytes with a name of at most 256
+bytes.
+.P
+.B sz2
+opens each file when the receiver has finished the previous one, and exits on
+the first error.
+The receiver can request data again from an earlier offset, so do not modify
+the files during the transfer.
+When the receiver skips a file,
+.B sz2
+reports it as skipped on standard error and continues with the next one.
+.SH OPTIONS
+.TP
+.BI "\-p, \-\-port " port
+Use the serial device
+.I port
+instead of standard input and output.
+On Windows,
+.I port
+is a COM port such as
+.BR COM3 .
+See
+.B TRANSPORT
+below.
+.TP
+.B \-\-no\-progress
+Do not show progress bars.
+Without this option, they appear when standard error is a terminal.
+.TP
+.B \-\-version
+Print the version and exit.
+.TP
+.B \-\-help
+Print usage information and exit.
+.SH TRANSPORT
+On Unix,
+.B sz2
+puts the serial device, or standard input when it is a terminal, into raw mode
+with eight data bits and no parity, and restores the previous settings on
+exit.
+The speed is not changed.
+.P
+On Windows,
+.B sz2
+opens the COM port exclusively at its configured speed with eight data bits,
+no parity, one stop bit, and DTR and RTS asserted.
+It fails if no data arrives for 10 seconds.
+Without
+.BR \-\-port ,
+both standard input and standard output must be redirected.
+.SH EXIT STATUS
+0 when the receiver ends the session, 1 on error, and 2 when no
+.I file
+is given.
+.SH EXAMPLES
+Send two files through a USB serial adapter on Linux:
+.P
+.EX
+stty \-F /dev/ttyUSB0 115200
+sz2 \-p /dev/ttyUSB0 kernel.img config.txt
+.EE
+.P
+Send a file over SSH to
+.BR rz2 (1)
+on
+.IR host :
+.P
+.EX
+mkfifo reply
+sz2 kernel.img < reply | ssh host rz2 incoming > reply
+.EE
+.SH SEE ALSO
+.BR rz2 (1),
+.BR sz (1),
+.BR stty (1)

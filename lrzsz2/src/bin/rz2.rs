@@ -14,18 +14,18 @@ use tempfile::NamedTempFile;
 use zmodem2::{Action, Event, FileInfo, Receiver};
 
 #[derive(FromArgs)]
-/// Receive files using ZMODEM.
+/// Receive files over ZMODEM.
 struct Arguments {
     /// serial device or COM port [default: stdin/stdout]
     #[argh(option, short = 'p')]
     port: Option<String>,
-    /// replace existing destination files after a complete transfer
+    /// replace existing files
     #[argh(switch)]
     overwrite: bool,
-    /// disable progress bars
+    /// do not show progress bars
     #[argh(switch)]
     no_progress: bool,
-    /// print version information and exit
+    /// print the version and exit
     #[argh(switch)]
     version: bool,
     /// destination directory [default: current directory]

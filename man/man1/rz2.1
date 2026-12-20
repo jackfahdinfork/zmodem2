@@ -1,0 +1,111 @@
+.\" SPDX-License-Identifier: GPL-3.0-or-later
+.\" Copyright (c) 2026 Jarkko Sakkinen
+.TH RZ2 1 "2026-12-20" "lrzsz2 0.7.3" "User Commands"
+.SH NAME
+rz2 \- receive files over ZMODEM
+.SH SYNOPSIS
+.SY rz2
+.OP \-p port
+.OP \-\-overwrite
+.OP \-\-no\-progress
+.RI [ directory ]
+.YS
+.SY rz2
+.B \-\-help
+.YS
+.SY rz2
+.B \-\-version
+.YS
+.SH DESCRIPTION
+.B rz2
+receives a batch of files from a ZMODEM sender such as
+.BR sz2 (1)
+or
+.BR sz (1)
+into an existing
+.IR directory ,
+by default the current directory.
+.P
+Each file is stored under the last component of the name offered by the
+sender.
+.B rz2
+writes the data to a temporary file in
+.I directory
+and checks its length against the size offered by the sender, if any.
+It then flushes the file to storage and renames it.
+On Windows, the offered name must be UTF-8 and a valid Windows filename other
+than a reserved device name such as
+.B CON
+or
+.BR COM1 .
+.P
+.B rz2
+exits on the first error.
+An existing destination is an error unless
+.B \-\-overwrite
+is given.
+Files completed before the error remain in
+.IR directory .
+.SH OPTIONS
+.TP
+.BI "\-p, \-\-port " port
+Use the serial device
+.I port
+instead of standard input and output.
+On Windows,
+.I port
+is a COM port such as
+.BR COM3 .
+See
+.B TRANSPORT
+below.
+.TP
+.B \-\-overwrite
+Replace existing destination files.
+.TP
+.B \-\-no\-progress
+Do not show progress bars.
+Without this option, they appear when standard error is a terminal.
+.TP
+.B \-\-version
+Print the version and exit.
+.TP
+.B \-\-help
+Print usage information and exit.
+.SH TRANSPORT
+On Unix,
+.B rz2
+puts the serial device, or standard input when it is a terminal, into raw mode
+with eight data bits and no parity, and restores the previous settings on
+exit.
+The speed is not changed.
+.P
+On Windows,
+.B rz2
+opens the COM port exclusively at its configured speed with eight data bits,
+no parity, one stop bit, and DTR and RTS asserted.
+It fails if no data arrives for 10 seconds.
+Without
+.BR \-\-port ,
+both standard input and standard output must be redirected.
+.SH EXIT STATUS
+0 when the sender ends the session, 1 on error.
+.SH EXAMPLES
+Receive into
+.I incoming
+through a USB serial adapter on Linux:
+.P
+.EX
+stty \-F /dev/ttyUSB0 115200
+rz2 \-p /dev/ttyUSB0 incoming
+.EE
+.P
+Receive into the current directory on Windows, replacing existing files:
+.P
+.EX
+rz2.exe \-p COM3 \-\-overwrite
+.EE
+.SH SEE ALSO
+.BR sz2 (1),
+.BR rz (1),
+.BR stty (1)
