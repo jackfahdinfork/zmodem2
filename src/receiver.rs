@@ -36,6 +36,7 @@ pub struct Receiver<C = SoftwareCrc> {
     buffer_len: u16,
     overlapped_io: bool,
     manual_accept: bool,
+    external_finish: bool,
     zrpos_retries: u8,
 }
 
@@ -111,10 +112,22 @@ impl<C: Crc> Receiver<C> {
             buffer_len,
             overlapped_io,
             manual_accept: false,
+            external_finish: false,
             zrpos_retries: 0,
         };
         receiver.queue_zrinit()?;
         Ok(receiver)
+    }
+
+    /// Lets a terminal transport handle the trailing CR/LF and final `OO`.
+    ///
+    /// Set this before feeding input. When enabled, the receiver stops at the
+    /// end of the peer's `ZFIN` checksum and reports [`Event::SessionCompleted`]
+    /// once the reply has been written. The caller must handle the unconsumed
+    /// suffix, including any prompt sharing the same read. By default the
+    /// receiver waits for and consumes `OO` itself.
+    pub fn set_external_finish(&mut self, external: bool) {
+        self.external_finish = external;
     }
 
     /// If `manual` is set, the receiver stops after each
@@ -279,7 +292,7 @@ impl<C: Crc> Receiver<C> {
     /// Returns the next [`Action`].
     pub fn poll(&mut self) -> Action<'_> {
         let pending = self.outgoing.pending();
-        if self.pending_event == Some(ReceiverEvent::Aborted) && !pending.is_empty() {
+        if self.state == ReceiverPhase::SessionEnd && !pending.is_empty() {
             return Action::WriteWire(pending);
         }
         if let Some(event) = self.pending_event.take() {
@@ -379,7 +392,12 @@ impl<C: Crc> Receiver<C> {
                 ) =>
             {
                 self.queue_header(ZFIN_HEADER)?;
-                self.state = ReceiverPhase::WaitOverAndOut { first_o: false };
+                if self.external_finish {
+                    self.state = ReceiverPhase::SessionEnd;
+                    self.pending_event = Some(ReceiverEvent::SessionComplete);
+                } else {
+                    self.state = ReceiverPhase::WaitOverAndOut { first_o: false };
+                }
             }
             _ => {}
         }

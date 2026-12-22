@@ -1193,3 +1193,39 @@ fn cancel_sequence_can_span_multiple_reads() {
     assert_eq!(sender.poll(), Action::Event(Event::Aborted));
     assert_eq!(receiver.poll(), Action::Event(Event::Aborted));
 }
+
+#[test]
+fn terminal_can_own_the_suffix_after_zfin() {
+    let mut receiver = Receiver::new().unwrap();
+    receiver.set_external_finish(true);
+    drain_wire_receiver(&mut receiver);
+    let finish = write_header(crate::header::ZFIN_HEADER);
+    let mut input = finish.clone();
+    input.extend_from_slice(b"OOterminal");
+    let n = receiver.submit_wire(&input).unwrap();
+    assert_eq!(&input[n..], b"\r\nOOterminal");
+    assert_eq!(receiver.poll(), Action::WriteWire(&finish));
+    receiver.wire_written(1);
+    assert_eq!(receiver.poll(), Action::WriteWire(&finish[1..]));
+    receiver.wire_written(finish.len() - 1);
+    assert_eq!(receiver.poll(), Action::Event(Event::SessionCompleted));
+    assert_eq!(receiver.submit_wire(&input[n..]).unwrap(), 0);
+    assert_eq!(receiver.poll(), Action::Idle);
+}
+
+#[test]
+fn receiver_waits_for_split_oo_by_default() {
+    let mut receiver = Receiver::new().unwrap();
+    drain_wire_receiver(&mut receiver);
+    let finish = write_header(crate::header::ZFIN_HEADER);
+    let n = receiver.submit_wire(&finish).unwrap();
+    drain_wire_receiver(&mut receiver);
+    assert_eq!(
+        receiver.submit_wire(&finish[n..]).unwrap(),
+        finish.len() - n
+    );
+    assert_eq!(receiver.submit_wire(b"O").unwrap(), 1);
+    assert_eq!(receiver.poll(), Action::Idle);
+    assert_eq!(receiver.submit_wire(b"Oterminal").unwrap(), 1);
+    assert_eq!(receiver.poll(), Action::Event(Event::SessionCompleted));
+}

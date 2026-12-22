@@ -127,7 +127,9 @@ pub enum Event<'a> {
     /// to distinguish the two.
     FileCompleted,
     /// The session ended normally. The sender reports it after `poll` has
-    /// returned the final `OO`.
+    /// returned the final `OO`. The receiver normally waits for that pair;
+    /// see [`Receiver::set_external_finish`](crate::Receiver::set_external_finish)
+    /// for transports that handle it themselves.
     SessionCompleted,
     /// The peer or the caller cancelled the session. The cancel sequence
     /// queued by `abort` precedes this event.
