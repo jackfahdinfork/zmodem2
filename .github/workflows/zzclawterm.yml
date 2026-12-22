@@ -1,0 +1,40 @@
+name: ZzClawTerm ZMODEM
+
+on:
+  push:
+    branches: [zzclawterm]
+  pull_request:
+    branches: [zzclawterm]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install protocol peers and lint tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lrzsz socat shellcheck mandoc
+      - name: Check workspace and run real lrzsz transfers
+        if: runner.os == 'Linux'
+        run: make ci
+      - name: Build and test the protocol library
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          cargo build --locked -p zmodem2 --lib
+          cargo test --locked -p zmodem2 --lib
+          cargo build --locked -p zmodem2 --no-default-features --lib
+          cargo test --locked -p zmodem2 --no-default-features --lib
