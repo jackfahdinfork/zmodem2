@@ -18,15 +18,13 @@ fn main() {
     let rz = find_prog("ZMODEM_RZ_BIN", &["rz", "lrzsz-rz"]);
     let sz = find_prog("ZMODEM_SZ_BIN", &["sz", "lrzsz-sz"]);
 
-    match (rz, sz) {
-        (Some(rz_path), Some(sz_path)) => {
-            println!("cargo:rustc-cfg=has_lrzsz");
-            println!("cargo:rustc-env=ZMODEM_RZ_BIN={}", rz_path.display());
-            println!("cargo:rustc-env=ZMODEM_SZ_BIN={}", sz_path.display());
-        }
-        _ => {
-            println!("cargo:warning=lrzsz not found");
-        }
+    // An absent lrzsz is deliberately silent. `has_lrzsz` only gates this crate's
+    // own integration tests, so a consumer that never builds them has nothing to
+    // act on, and lrzsz is not normally installed on Windows or macOS.
+    if let (Some(rz_path), Some(sz_path)) = (rz, sz) {
+        println!("cargo:rustc-cfg=has_lrzsz");
+        println!("cargo:rustc-env=ZMODEM_RZ_BIN={}", rz_path.display());
+        println!("cargo:rustc-env=ZMODEM_SZ_BIN={}", sz_path.display());
     }
 }
 
