@@ -214,12 +214,13 @@ pub(crate) fn write_subpacket<const N: usize>(
     encoding: Encoding,
     kind: SubpacketType,
     data: &[u8],
+    escape_control: bool,
 ) -> Result<(), Error> {
     let kind = kind as u8;
-    write_slice_escaped(out, data)?;
+    write_slice_escaped(out, data, escape_control)?;
     out.extend_from_slice(&[ZDLE, kind])?;
     let checksum = Checksum::compute(crc, encoding, data, Some(kind));
-    write_slice_escaped(out, checksum.as_bytes())
+    write_slice_escaped(out, checksum.as_bytes(), escape_control)
 }
 
 #[cfg(test)]

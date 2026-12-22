@@ -328,7 +328,7 @@ impl<C: Crc> Receiver<C> {
     }
 
     fn queue_header(&mut self, header: Header) -> Result<(), Error> {
-        self.outgoing.header(header, &mut self.crc)
+        self.outgoing.header(header, &mut self.crc, false)
     }
 
     fn queue_zrinit(&mut self) -> Result<(), Error> {

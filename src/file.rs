@@ -61,9 +61,17 @@ pub(crate) fn write_zfile<const N: usize>(
     crc: &mut impl Crc,
     encoding: Encoding,
     metadata: &[u8],
+    escape_control: bool,
 ) -> Result<(), Error> {
-    Header::new(encoding, Frame::ZFILE, [0; 4]).write(out, crc)?;
-    write_subpacket(out, crc, encoding, SubpacketType::ZCRCW, metadata)
+    Header::new(encoding, Frame::ZFILE, [0; 4]).write(out, crc, escape_control)?;
+    write_subpacket(
+        out,
+        crc,
+        encoding,
+        SubpacketType::ZCRCW,
+        metadata,
+        escape_control,
+    )
 }
 
 #[cfg(test)]

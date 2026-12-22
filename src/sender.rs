@@ -21,20 +21,21 @@ struct ReceiverCaps {
     buffer_len: u16,
     overlapped_io: bool,
     encoding: Encoding,
+    escape_control: bool,
 }
 
 impl ReceiverCaps {
-    fn from_header(header: Header) -> Self {
+    fn update(&mut self, header: Header) {
         let (buffer_len, flags) = header.receiver_caps();
-        Self {
-            buffer_len,
-            overlapped_io: flags.contains(Zrinit::CANOVIO),
-            encoding: if flags.contains(Zrinit::CANFC32) {
-                Encoding::ZBIN32
-            } else {
-                Encoding::ZBIN
-            },
-        }
+        self.buffer_len = buffer_len;
+        self.overlapped_io = flags.contains(Zrinit::CANOVIO);
+        self.encoding = if flags.contains(Zrinit::CANFC32) {
+            Encoding::ZBIN32
+        } else {
+            Encoding::ZBIN
+        };
+        // Once requested, protect the link even if later ZRINITs omit ESCCTL.
+        self.escape_control |= flags.contains(Zrinit::ESCCTL);
     }
 
     fn packet_size(&self) -> usize {
@@ -103,6 +104,7 @@ impl<C: Crc> Sender<C> {
                 buffer_len: 0,
                 overlapped_io: false,
                 encoding: Encoding::ZBIN,
+                escape_control: false,
             },
             outgoing: Output::new(),
             decoder: Decoder::new(),
@@ -203,10 +205,20 @@ impl<C: Crc> Sender<C> {
         let encoding = self.caps.encoding;
         self.outgoing.queue(|out| {
             if request.needs_header {
-                Header::new(encoding, Frame::ZDATA, request.offset.get().to_le_bytes())
-                    .write(out, &mut self.crc)?;
+                Header::new(encoding, Frame::ZDATA, request.offset.get().to_le_bytes()).write(
+                    out,
+                    &mut self.crc,
+                    self.caps.escape_control,
+                )?;
             }
-            write_subpacket(out, &mut self.crc, encoding, kind, data)
+            write_subpacket(
+                out,
+                &mut self.crc,
+                encoding,
+                kind,
+                data,
+                self.caps.escape_control,
+            )
         })?;
         self.state = if last {
             SenderPhase::WaitFileAck(next)
@@ -312,12 +324,20 @@ impl<C: Crc> Sender<C> {
     }
 
     fn queue_header(&mut self, header: Header) -> Result<(), Error> {
-        self.outgoing.header(header, &mut self.crc)
+        self.outgoing
+            .header(header, &mut self.crc, self.caps.escape_control)
     }
 
     fn queue_zfile(&mut self) -> Result<(), Error> {
-        self.outgoing
-            .queue(|out| write_zfile(out, &mut self.crc, self.caps.encoding, &self.metadata))
+        self.outgoing.queue(|out| {
+            write_zfile(
+                out,
+                &mut self.crc,
+                self.caps.encoding,
+                &self.metadata,
+                self.caps.escape_control,
+            )
+        })
     }
 
     fn handle_header(&mut self, header: Header) -> Result<(), Error> {
@@ -364,7 +384,7 @@ impl<C: Crc> Sender<C> {
             self.state,
             SenderPhase::WaitReceiverInit | SenderPhase::ReadyForFile | SenderPhase::WaitFileDone
         ) {
-            self.caps = ReceiverCaps::from_header(header);
+            self.caps.update(header);
         }
         match self.state {
             SenderPhase::WaitReceiverInit => {

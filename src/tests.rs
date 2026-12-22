@@ -17,7 +17,7 @@ use rstest::rstest;
 
 fn write_header(header: Header) -> Vec<u8> {
     let mut buf = Buffer::<64>::new();
-    header.write(&mut buf, &mut SoftwareCrc).unwrap();
+    header.write(&mut buf, &mut SoftwareCrc, false).unwrap();
     buf.to_vec()
 }
 
@@ -1026,4 +1026,78 @@ fn test_manual_accept_at_eof_completes() {
     ));
     assert!(receiver.submit_wire(&zeof).unwrap() > 0);
     assert_eq!(receiver.poll(), Action::Event(Event::FileCompleted));
+}
+
+fn take_sender_wire(sender: &mut Sender) -> Vec<u8> {
+    let Action::WriteWire(bytes) = sender.poll() else {
+        panic!("expected pending wire data");
+    };
+    let bytes = bytes.to_vec();
+    sender.wire_written(bytes.len());
+    bytes
+}
+
+fn assert_escaped_frame(bytes: &[u8], encoding: Encoding, frame: Frame, count: u32) {
+    assert_eq!(
+        parse_first_header(bytes),
+        Header::new(encoding, frame, count.to_le_bytes())
+    );
+    let mut bytes = bytes.iter().copied();
+    while let Some(byte) = bytes.next() {
+        if byte == ZDLE {
+            assert!(bytes.next().is_some());
+        } else {
+            assert_ne!(byte & 0x60, 0, "unescaped control: {byte:#x}");
+        }
+    }
+}
+
+fn send_response(sender: &mut Sender, frame: Frame, flags: [u8; 4]) {
+    let response = write_header(Header::new(Encoding::ZHEX, frame, flags));
+    assert!(sender.submit_wire(&response).unwrap() > 0);
+}
+
+#[rstest]
+#[case(Encoding::ZBIN, Zrinit::empty(), &[0xc6, ZDLE, 0xdd])]
+#[case(Encoding::ZBIN32, Zrinit::CANFC32, &[0x51, ZDLE, 0xc1, 0x32, 0x47])]
+fn escctl_escapes_headers_metadata_data_and_checksums(
+    #[case] encoding: Encoding,
+    #[case] caps: Zrinit,
+    #[case] checksum: &[u8],
+) {
+    let mut sender = Sender::new().unwrap();
+    drain_wire_sender(&mut sender);
+    sender
+        .start_file(FileInfo::new(b"control.bin", Some(Position::new(260))))
+        .unwrap();
+    send_response(
+        &mut sender,
+        Frame::ZRINIT,
+        [0, 0, 0, (caps | Zrinit::ESCCTL).bits()],
+    );
+    let offer = take_sender_wire(&mut sender);
+    assert_escaped_frame(&offer, encoding, Frame::ZFILE, 0);
+    send_response(&mut sender, Frame::ZNAK, [0; 4]);
+    assert_eq!(take_sender_wire(&mut sender), offer);
+
+    send_response(&mut sender, Frame::ZRPOS, [0; 4]);
+    assert_eq!(
+        sender.poll(),
+        Action::ReadFile {
+            offset: Position::new(0),
+            max_len: 260
+        }
+    );
+    // Four trailing zeros put a control byte in both CRC variants.
+    let payload: Vec<u8> = (0..=255).chain([0; 4]).collect();
+    sender.submit_file(&payload).unwrap();
+    let data = take_sender_wire(&mut sender);
+    assert_escaped_frame(&data, encoding, Frame::ZDATA, 0);
+    for byte in (0u8..=31).chain(128..=159) {
+        assert!(data.windows(2).any(|pair| pair == [ZDLE, byte ^ 0x40]));
+    }
+    assert!(data.ends_with(checksum));
+
+    send_response(&mut sender, Frame::ZACK, 260u32.to_le_bytes());
+    assert_escaped_frame(&take_sender_wire(&mut sender), encoding, Frame::ZEOF, 260);
 }

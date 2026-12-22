@@ -39,8 +39,13 @@ impl<const N: usize> Output<N> {
         self.offset = 0;
     }
 
-    pub(crate) fn header(&mut self, header: Header, crc: &mut impl Crc) -> Result<(), Error> {
-        self.queue(|buf| header.write(buf, crc))
+    pub(crate) fn header(
+        &mut self,
+        header: Header,
+        crc: &mut impl Crc,
+        escape_control: bool,
+    ) -> Result<(), Error> {
+        self.queue(|buf| header.write(buf, crc, escape_control))
     }
 
     /// Never expose a partially encoded frame to the caller.

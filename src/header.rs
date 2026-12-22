@@ -60,6 +60,7 @@ impl Header {
         self,
         out: &mut Buffer<N>,
         crc: &mut impl Crc,
+        escape_control: bool,
     ) -> Result<(), Error> {
         let [a, b, c, d] = self.flags;
         let payload = [self.frame as u8, a, b, c, d];
@@ -78,8 +79,8 @@ impl Header {
             Ok(())
         } else {
             out.extend_from_slice(&[ZPAD, ZDLE, self.encoding as u8])?;
-            write_slice_escaped(out, &payload)?;
-            write_slice_escaped(out, checksum.as_bytes())
+            write_slice_escaped(out, &payload, escape_control)?;
+            write_slice_escaped(out, checksum.as_bytes(), escape_control)
         }
     }
 
@@ -238,9 +239,14 @@ bitflags! {
 pub(crate) fn write_slice_escaped<const N: usize>(
     out: &mut Buffer<N>,
     bytes: &[u8],
+    escape_control: bool,
 ) -> Result<(), Error> {
     for &byte in bytes {
-        let escaped = zdle::ZDLE_TABLE[usize::from(byte)];
+        let escaped = if escape_control && byte & 0x60 == 0 {
+            byte ^ 0x40
+        } else {
+            zdle::ZDLE_TABLE[usize::from(byte)]
+        };
         if escaped != byte {
             out.push(ZDLE)?;
         }
