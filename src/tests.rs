@@ -510,6 +510,20 @@ fn test_sender_skips_file_on_zskip() {
     sender.submit_wire(&zskip).unwrap();
 
     assert_eq!(sender.poll(), Action::Event(Event::FileCompleted));
+    assert!(sender.last_file_skipped());
+
+    sender
+        .start_file(FileInfo::new(b"empty", Some(Position::new(0))))
+        .unwrap();
+    drain_wire_sender(&mut sender);
+    send_response(&mut sender, Frame::ZRPOS, [0; 4]);
+    assert_eq!(
+        parse_first_header(&take_sender_wire(&mut sender)).frame(),
+        Frame::ZEOF
+    );
+    send_response(&mut sender, Frame::ZRINIT, [0; 4]);
+    assert_eq!(sender.poll(), Action::Event(Event::FileCompleted));
+    assert!(!sender.last_file_skipped());
 }
 
 #[test]
@@ -1100,4 +1114,82 @@ fn escctl_escapes_headers_metadata_data_and_checksums(
 
     send_response(&mut sender, Frame::ZACK, 260u32.to_le_bytes());
     assert_escaped_frame(&take_sender_wire(&mut sender), encoding, Frame::ZEOF, 260);
+}
+
+#[test]
+fn escctl_survives_crc_renegotiation_between_files() {
+    let mut sender = Sender::new().unwrap();
+    drain_wire_sender(&mut sender);
+    send_response(
+        &mut sender,
+        Frame::ZRINIT,
+        [0, 0, 0, (Zrinit::CANFC32 | Zrinit::ESCCTL).bits()],
+    );
+    sender
+        .start_file(FileInfo::new(b"empty", Some(Position::new(0))))
+        .unwrap();
+    assert_escaped_frame(
+        &take_sender_wire(&mut sender),
+        Encoding::ZBIN32,
+        Frame::ZFILE,
+        0,
+    );
+    send_response(&mut sender, Frame::ZRPOS, [0; 4]);
+    drain_wire_sender(&mut sender);
+    send_response(&mut sender, Frame::ZRINIT, [0; 4]);
+    assert_eq!(sender.poll(), Action::Event(Event::FileCompleted));
+
+    sender
+        .start_file(FileInfo::new(b"zeros", Some(Position::new(1024))))
+        .unwrap();
+    assert_escaped_frame(
+        &take_sender_wire(&mut sender),
+        Encoding::ZBIN,
+        Frame::ZFILE,
+        0,
+    );
+    send_response(&mut sender, Frame::ZRPOS, [0; 4]);
+    sender.submit_file(&[0; 1024]).unwrap();
+    let first = take_sender_wire(&mut sender);
+    assert_escaped_frame(&first, Encoding::ZBIN, Frame::ZDATA, 0);
+    assert!(first.len() > 2048);
+
+    // A stale ACK must not restart the transfer; an explicit ZRPOS can.
+    send_response(&mut sender, Frame::ZACK, [0; 4]);
+    assert_eq!(sender.poll(), Action::Idle);
+    send_response(&mut sender, Frame::ZRPOS, [0; 4]);
+    sender.submit_file(&[0; 1024]).unwrap();
+    assert_eq!(take_sender_wire(&mut sender), first);
+    send_response(&mut sender, Frame::ZACK, 1024u32.to_le_bytes());
+    assert_escaped_frame(
+        &take_sender_wire(&mut sender),
+        Encoding::ZBIN,
+        Frame::ZEOF,
+        1024,
+    );
+    send_response(&mut sender, Frame::ZRINIT, [0; 4]);
+    assert_eq!(sender.poll(), Action::Event(Event::FileCompleted));
+    sender.finish().unwrap();
+    assert_eq!(
+        take_sender_wire(&mut sender),
+        write_header(crate::header::ZFIN_HEADER)
+    );
+}
+
+#[test]
+fn cancel_sequence_can_span_multiple_reads() {
+    let mut sender = Sender::new().unwrap();
+    let mut receiver = Receiver::new().unwrap();
+    drain_wire_sender(&mut sender);
+    drain_wire_receiver(&mut receiver);
+    for _ in 0..4 {
+        assert_eq!(sender.submit_wire(&[ZDLE]).unwrap(), 1);
+        assert_eq!(receiver.submit_wire(&[ZDLE]).unwrap(), 1);
+        assert_eq!(sender.poll(), Action::Idle);
+        assert_eq!(receiver.poll(), Action::Idle);
+    }
+    assert_eq!(sender.submit_wire(&[ZDLE]).unwrap(), 1);
+    assert_eq!(receiver.submit_wire(&[ZDLE]).unwrap(), 1);
+    assert_eq!(sender.poll(), Action::Event(Event::Aborted));
+    assert_eq!(receiver.poll(), Action::Event(Event::Aborted));
 }
