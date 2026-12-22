@@ -59,7 +59,7 @@ impl<C: Crc + ?Sized> Crc for &mut C {
     }
 }
 
-/// The default [`Crc`], which computes both checksums bit by bit.
+/// The default [`Crc`], which uses tables generated at compile time.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SoftwareCrc;
 
@@ -103,7 +103,44 @@ impl Checksum {
     }
 }
 
-const fn crc16_update(mut crc: u16, byte: u8) -> u16 {
+// Generate the tables at compile time without allocating or changing the Crc provider API.
+const CRC16_TABLE: [u16; 256] = {
+    let mut table = [0; 256];
+    let mut byte = 0u8;
+    loop {
+        table[byte as usize] = crc16_bitwise(0, byte);
+        if byte == u8::MAX {
+            break;
+        }
+        byte += 1;
+    }
+    table
+};
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut byte = 0u8;
+    loop {
+        table[byte as usize] = crc32_bitwise(0, byte);
+        if byte == u8::MAX {
+            break;
+        }
+        byte += 1;
+    }
+    table
+};
+
+/// Performs a single byte update for CRC-16-XMODEM.
+const fn crc16_update(crc: u16, byte: u8) -> u16 {
+    (crc << 8) ^ CRC16_TABLE[((crc >> 8) ^ byte as u16) as usize]
+}
+
+/// Performs a single byte update for CRC-32-ISO-HDLC.
+const fn crc32_update(crc: u32, byte: u8) -> u32 {
+    (crc >> 8) ^ CRC32_TABLE[((crc ^ byte as u32) & 0xff) as usize]
+}
+
+const fn crc16_bitwise(mut crc: u16, byte: u8) -> u16 {
     crc ^= (byte as u16) << 8;
     let mut i = 0;
     while i < 8 {
@@ -117,7 +154,7 @@ const fn crc16_update(mut crc: u16, byte: u8) -> u16 {
     crc
 }
 
-const fn crc32_update(mut crc: u32, byte: u8) -> u32 {
+const fn crc32_bitwise(mut crc: u32, byte: u8) -> u32 {
     crc ^= byte as u32;
     let mut i = 0;
     while i < 8 {
@@ -129,4 +166,57 @@ const fn crc32_update(mut crc: u32, byte: u8) -> u32 {
         i += 1;
     }
     crc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Crc, SoftwareCrc, crc16_bitwise, crc16_update, crc32_bitwise, crc32_update};
+
+    #[test]
+    fn software_crc_includes_the_optional_subpacket_terminator() {
+        for (data, end) in [(b"123456789".as_slice(), None), (b"12345678", Some(b'9'))] {
+            assert_eq!(SoftwareCrc.crc16(data, end), 0x31c3);
+            assert_eq!(SoftwareCrc.crc32(data, end), 0xcbf4_3926);
+        }
+        assert_eq!(SoftwareCrc.crc16(b"", None), 0);
+        assert_eq!(SoftwareCrc.crc32(b"", None), 0);
+    }
+
+    #[test]
+    fn every_byte_matches_bitwise_updates_across_crc_states() {
+        for byte in 0..=u8::MAX {
+            for state in [0, 1, 0x1021, 0x8000, 0x5555, 0xaaaa, u16::MAX] {
+                assert_eq!(crc16_update(state, byte), crc16_bitwise(state, byte));
+            }
+            for state in [
+                0,
+                1,
+                0xedb8_8320,
+                0x8000_0000,
+                0x5555_5555,
+                0xaaaa_aaaa,
+                u32::MAX,
+            ] {
+                assert_eq!(crc32_update(state, byte), crc32_bitwise(state, byte));
+            }
+        }
+    }
+
+    #[test]
+    fn binary_subpackets_match_bitwise_checksums() {
+        let mut data = [0u8; 4099];
+        for (byte, value) in data.iter_mut().zip((0..=u8::MAX).cycle()) {
+            *byte = value;
+        }
+        for size in [0, 1, 3, 255, 1024, 4099] {
+            let payload = &data[..size];
+            for end in [None, Some(0x68), Some(0x69), Some(0x6a), Some(0x6b)] {
+                let bytes = payload.iter().copied().chain(end);
+                let expected16 = bytes.clone().fold(0, crc16_bitwise);
+                let expected32 = !bytes.fold(u32::MAX, crc32_bitwise);
+                assert_eq!(SoftwareCrc.crc16(payload, end), expected16);
+                assert_eq!(SoftwareCrc.crc32(payload, end), expected32);
+            }
+        }
+    }
 }
